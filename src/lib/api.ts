@@ -78,6 +78,7 @@ const mockConfig: Config = {
   shareLocations: [],
   retired: [],
   runtimes: {},
+  devApproved: [],
 };
 
 /** ブラウザ表示の確認用に、外から差し込める値 (tools/manual-shots.mjs がマニュアルの画面を撮るときに使う) */
@@ -102,6 +103,8 @@ type MockHooks = {
   __mockIcons?: Record<string, string>;
   /** サイト (origin) → 関連ページのアイコンの URL */
   __mockLinkIcons?: Record<string, string>;
+  /** パス → repotether.toml の中身 (ブラウザ表示・画面の画像用) */
+  __mockProjectFile?: Record<string, ProjectFile>;
 };
 const hooks = () => (typeof window === "undefined" ? {} : (window as unknown as MockHooks));
 
@@ -569,6 +572,87 @@ export async function readReadme(path: string): Promise<Readme | null> {
     };
   }
   return call("read_readme", { path });
+}
+
+/** repotether.toml / repotether.local.toml の関連ページ */
+export interface FileLink {
+  name: string;
+  url: string;
+  /** どのファイルに書いてあったか */
+  file: string;
+}
+
+/** repotether.toml / repotether.local.toml の開発サーバー */
+export interface DevEntry {
+  name: string;
+  command: string;
+  cwd: string | null;
+  url: string | null;
+  file: string;
+}
+
+export interface ProjectFile {
+  links: FileLink[];
+  dev: DevEntry[];
+  /** 読めなかったファイル・書き方の誤り */
+  problems: string[];
+  /** 見つかったファイルの名前 */
+  found: string[];
+}
+
+export const PROJECT_FILE = "repotether.toml";
+export const PROJECT_FILE_LOCAL = "repotether.local.toml";
+
+/** リポジトリの根の repotether.toml などを読む。無ければ中身が空 */
+export async function readProjectFile(path: string): Promise<ProjectFile> {
+  if (!inTauri) {
+    // ブラウザ表示ではファイルを読めないので、window.__mockProjectFile にあればその中身にする
+    const empty: ProjectFile = { links: [], dev: [], problems: [], found: [] };
+    return structuredClone(hooks().__mockProjectFile?.[path] ?? empty);
+  }
+  return call("read_project_file", { path });
+}
+
+/** repotether.toml の雛形 (フォルダの設定ファイルと、アプリで登録した関連ページから) */
+export async function suggestProjectFile(path: string, links: { title: string; url: string }[]): Promise<string> {
+  const pairs = links.map((l) => [l.title, l.url] as [string, string]);
+  if (!inTauri) {
+    return `# ブラウザ表示の見本\n\n[[dev]]\nname    = "開発"\ncommand = "pnpm dev"\nurl     = "http://localhost:5173"\n${pairs
+      .map(([n, u]) => `\n[[link]]\nname = ${JSON.stringify(n)}\nurl  = ${JSON.stringify(u)}\n`)
+      .join("")}`;
+  }
+  return call("suggest_project_file", { path, links: pairs });
+}
+
+/** 雛形を書き出す。すでにあれば失敗する。notes は知らせること (.git/info/exclude に足したなど) */
+export async function createProjectFile(
+  path: string,
+  local: boolean,
+  content: string,
+  exclude: boolean,
+): Promise<{ path: string; notes: string[] }> {
+  if (!inTauri) throw new Error("ブラウザ表示では作れません");
+  return call("create_project_file", { path, local, content, exclude });
+}
+
+/**
+ * repotether.toml の [[dev]] の index 番目を、選んだ端末で起動する。command は画面で見せたもの (食い違えば起動しない)。
+ * まだ確かめていないコマンドなら起動せず、設定の devApproved に入れるキーを返す
+ */
+export async function devStart(
+  path: string,
+  index: number,
+  command: string,
+  terminal = "",
+): Promise<{ started: boolean; approvalKey: string | null }> {
+  if (!inTauri) throw new Error("ブラウザ表示では起動できません");
+  return call("dev_start", { path, index, command, terminal });
+}
+
+/** URL ごとに、手元のポートで何かが待ち受けているか。手元の URL でなければ null */
+export async function portsOpen(urls: string[]): Promise<(boolean | null)[]> {
+  if (!inTauri) return urls.map(() => null);
+  return call("ports_open", { urls });
 }
 
 /** 画像の中身から種類を見分ける (SVG は種類を付けないと img で出ない) */

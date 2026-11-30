@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import type { Project } from "$lib/derive";
   import type { Commit, Link, SessionFinding } from "$lib/types";
   import { formatDateTime, formatTime, relative, toMs, dayKey, formatDayLabel } from "$lib/format";
@@ -18,16 +19,21 @@
     setLinks,
     setTags,
     toast,
+    updateConfig,
     openTranscript,
     pullRepo,
     resumeSession,
     scanVulns,
     type DetailTab,
   } from "$lib/store.svelte";
-  import { hostOf, normalizeUrl, titleCandidate } from "$lib/links";
+  import { barItems, hostOf, normalizeUrl, titleCandidate } from "$lib/links";
+  import { PROJECT_FILE_RULE } from "$lib/projectfile";
+  import ProjectFileDialog from "./ProjectFileDialog.svelte";
+  import DevStartDialog from "./DevStartDialog.svelte";
   import * as vulnsLib from "$lib/vulns";
   import AssessBlock from "./AssessBlock.svelte";
   import JudgeTag from "./JudgeTag.svelte";
+  import LinkBar from "./LinkBar.svelte";
   import ProjectActions from "./ProjectActions.svelte";
   import ReadmeView from "./ReadmeView.svelte";
   import RemoteBadges from "./RemoteBadges.svelte";
@@ -80,6 +86,147 @@
 
   // ---- 関連ページ (サービスの管理画面など) ----
   const links = $derived(app.config?.links?.[project.prefKey] ?? []);
+
+  // リポジトリの根の repotether.toml / repotether.local.toml。選んだときと、読み直したときに読む
+  // 読み直しのあいだは前の中身を出しておく (行がちらつかないように)。別のプロジェクトに移ったら捨てる
+  let fileState = $state<{ path: string; file: api.ProjectFile } | null>(null);
+  const projectFile = $derived(fileState && fileState.path === project.path ? fileState.file : null);
+  /** 雛形を作ったあとに読み直すための印 */
+  let fileNonce = $state(0);
+  $effect(() => {
+    const path = project.path;
+    void app.snapshot?.generatedAt;
+    void fileNonce;
+    if (!path) return;
+    let cancelled = false;
+    api
+      .readProjectFile(path)
+      .then((file) => {
+        if (!cancelled) fileState = { path, file };
+      })
+      .catch((e) => {
+        if (!cancelled) fileState = { path, file: { links: [], dev: [], problems: [errorText(e)], found: [] } };
+      });
+    return () => (cancelled = true);
+  });
+  const bar = $derived(barItems(projectFile, links));
+
+  // ---- 開発サーバー (repotether.toml の [[dev]]) ----
+  /** URL → 手元のポートで動いているか (手元の URL でなければ null) */
+  let devRunning = $state<Record<string, boolean | null>>({});
+  /** 起動したあと、ポートが開くのを待っている URL */
+  let devWaiting = $state<string | null>(null);
+  let confirmDev = $state<{ dev: api.DevEntry; index: number; key: string; folder: string } | null>(null);
+  const devUrls = $derived((projectFile?.dev ?? []).flatMap((d) => (d.url ? [d.url] : [])));
+
+  async function checkPorts(urls: string[]) {
+    if (!urls.length) return;
+    try {
+      const r = await api.portsOpen(urls);
+      devRunning = Object.fromEntries(urls.map((u, i) => [u, r[i]]));
+    } catch {
+      // 見えなくても困らない (押せば起動を試す)
+    }
+  }
+
+  // 詳細パネルを開いているあいだ、5 秒ごとに見る (窓が隠れているあいだは見ない)
+  $effect(() => {
+    const urls = devUrls;
+    checkPorts(urls);
+    if (!urls.length) return;
+    const t = setInterval(() => !document.hidden && checkPorts(urls), 5000);
+    return () => clearInterval(t);
+  });
+
+  /** 動いていればブラウザで開き、止まっていれば起動する (確かめていないコマンドなら先に確かめる) */
+  async function startDev(index: number) {
+    const d = projectFile?.dev[index];
+    if (!d || !project.path) return;
+    if (d.url && devRunning[d.url]) return openLink(d.url);
+    if (!d.command) {
+      toast(`${d.name}: command が書いてないので起動できません`);
+      return;
+    }
+    if (d.url && devWaiting === d.url) return;
+    try {
+      const r = await api.devStart(project.path, index, d.command, prefs.terminal);
+      if (!r.started && r.approvalKey) {
+        const folder = d.cwd && d.cwd !== "." ? `${project.path}${api.sep}${d.cwd.replace(/[\\/]/g, api.sep)}` : project.path;
+        confirmDev = { dev: d, index, key: r.approvalKey, folder };
+        return;
+      }
+      await waitAndOpen(d);
+    } catch (e) {
+      toast(errorText(e));
+    }
+  }
+
+  async function approveAndStart() {
+    const c = confirmDev;
+    confirmDev = null;
+    if (!c || !app.config) return;
+    try {
+      await updateConfig({ ...app.config, devApproved: [...(app.config.devApproved ?? []), c.key] });
+    } catch (e) {
+      toast(errorText(e));
+      return;
+    }
+    await startDev(c.index);
+  }
+
+  /** 起動したあと、ポートが開いたらブラウザで開く (90 秒まで待つ) */
+  async function waitAndOpen(d: api.DevEntry) {
+    const url = d.url;
+    if (!url) {
+      toast(`${d.name} を端末で起動しました`);
+      return;
+    }
+    devWaiting = url;
+    toast(`${d.name} を端末で起動しました。ポートが開いたらブラウザで開きます`);
+    const until = Date.now() + 90_000;
+    while (Date.now() < until && devWaiting === url) {
+      await new Promise((r) => setTimeout(r, 1000));
+      const [open] = await api.portsOpen([url]).catch(() => [null]);
+      if (open === null) {
+        // 手元の URL でなければ、開いたかを見られないので待たない
+        devWaiting = null;
+        return;
+      }
+      if (open) {
+        devRunning = { ...devRunning, [url]: true };
+        devWaiting = null;
+        await openLink(url);
+        return;
+      }
+    }
+    if (devWaiting === url) {
+      devWaiting = null;
+      toast(`${d.name}: 90 秒待ってもポートが開きませんでした。端末の表示を見てください`);
+    }
+  }
+
+  // 雛形 (repotether.toml を作る) と、CLAUDE.md に貼る決まりの写し
+  let makingFile = $state(false);
+  const canMakeFile = $derived(
+    !!project.path && !!projectFile && !(projectFile.found.includes(api.PROJECT_FILE) && projectFile.found.includes(api.PROJECT_FILE_LOCAL)),
+  );
+  async function copyRule() {
+    try {
+      await navigator.clipboard.writeText(PROJECT_FILE_RULE);
+      toast("CLAUDE.md に貼る決まりを写しました (~/.claude/CLAUDE.md に貼ると、どのリポジトリでも Claude が書きます)");
+    } catch (e) {
+      toast(errorText(e));
+    }
+  }
+
+  // 上の行の「編集」: 概要タブの関連ページの欄へ
+  let linksSection = $state<HTMLElement | null>(null);
+  async function goEditLinks() {
+    selectTab("summary");
+    await tick();
+    linksSection?.scrollIntoView({ block: "start", behavior: "smooth" });
+  }
+
   let linkUrl = $state("");
   let linkTitle = $state("");
   let linkFetching = $state(false);
@@ -536,6 +683,7 @@
     {#if project.path}<div class="mono muted path">{project.path}</div>{/if}
     {#if project.languages.length}<div class="muted small">言語: {project.languages.join(" · ")}</div>{/if}
     <ProjectActions {project} />
+    <LinkBar items={bar} running={devRunning} waiting={devWaiting} ondev={(i) => startDev(i)} onedit={goEditLinks} />
   </div>
 
   <div class="tabs" role="tablist">
@@ -577,7 +725,7 @@
       {#if tagError}<p class="small err">{tagError}</p>{/if}
     </section>
 
-    <section>
+    <section bind:this={linksSection}>
       <h3>
         関連ページ
         {#if linkEdit}
@@ -586,7 +734,60 @@
         {:else if links.length}
           <button class="small-btn" onclick={startLinkEdit} title="名前・URL・並び順を変える">編集</button>
         {/if}
+        {#if !linkEdit}
+          {#if canMakeFile}
+            <button
+              class="small-btn"
+              onclick={() => (makingFile = true)}
+              title="{api.PROJECT_FILE} (リポジトリに書く関連ページと開発サーバー) を、見つけた設定から作る"
+            >＋ 雛形</button>
+          {/if}
+          <button class="small-btn" onclick={copyRule} title="{api.PROJECT_FILE} の書き方を Claude に伝える決まりを写す (CLAUDE.md に貼る)">⧉ ルール</button>
+        {/if}
       </h3>
+      {#if projectFile && (projectFile.links.length || projectFile.dev.length || projectFile.problems.length)}
+        <ul class="plain links">
+          {#each projectFile.dev as d, i (i)}
+            <li>
+              {#if d.url}
+                <button class="page" onclick={() => openLink(d.url!)} title="{d.url} をブラウザで開く{d.command ? `\n起動のコマンド: ${d.command}` : ''}">
+                  <span class="dev-mark" aria-hidden="true">▶</span>
+                  <span class="page-title">{d.name}</span>
+                  <span class="muted small">{hostOf(d.url)}</span>
+                </button>
+              {:else}
+                <span class="page plain-row" title="URL が書いてないので開けません">
+                  <span class="dev-mark" aria-hidden="true">▶</span>
+                  <span class="page-title">{d.name}</span>
+                </span>
+              {/if}
+              {#if d.url && devRunning[d.url]}
+                <span class="state-tag on" title="{d.url} のポートで動いています">● 動作中</span>
+              {:else if d.url && devWaiting === d.url}
+                <span class="state-tag" title="ポートが開くのを待っています">起動中…</span>
+              {:else if d.command}
+                <button class="run" onclick={() => startDev(i)} title="端末で {d.command} を動かす{d.url ? '。ポートが開いたらブラウザで開く' : ''}">▶ 起動</button>
+              {/if}
+              <span class="file-tag" title="{d.file} に書いてあります (アプリでは変えられません){d.command ? `\n起動のコマンド: ${d.command}` : ''}">{d.file}</span>
+            </li>
+          {/each}
+          {#each projectFile.links as l (l.url)}
+            <li>
+              <button class="page" onclick={() => openLink(l.url)} title="{l.url} をブラウザで開く">
+                {#await api.linkIcon(l.url)}
+                  <span class="favicon"></span>
+                {:then src}
+                  {#if src}<img class="favicon" {src} alt="" />{:else}<span class="favicon none"></span>{/if}
+                {/await}
+                <span class="page-title">{l.name}</span>
+                <span class="muted small">{hostOf(l.url)}</span>
+              </button>
+              <span class="file-tag" title="{l.file} に書いてあります (アプリでは変えられません)">{l.file}</span>
+            </li>
+          {/each}
+        </ul>
+        {#each projectFile.problems as p (p)}<p class="small err">{p}</p>{/each}
+      {/if}
       {#if linkEdit}
         <ul class="plain link-edit">
           {#each linkEdit as l, i}
@@ -1111,6 +1312,18 @@
       {/if}
     {/if}
   </div>
+{#if makingFile && project.path && projectFile}
+  <ProjectFileDialog
+    path={project.path}
+    {links}
+    found={projectFile.found}
+    onclose={() => (makingFile = false)}
+    oncreated={() => fileNonce++}
+  />
+{/if}
+{#if confirmDev}
+  <DevStartDialog dev={confirmDev.dev} folder={confirmDev.folder} onclose={() => (confirmDev = null)} onstart={approveAndStart} />
+{/if}
 </aside>
 
 <style>
@@ -1447,6 +1660,51 @@
     background: var(--surface-2);
     border: 1px solid var(--line);
     box-sizing: border-box;
+  }
+
+  /* URL の無い開発サーバー: 押せないので枠を付けない */
+  .links .plain-row {
+    border: 1px solid transparent;
+    padding: 4px 10px;
+    cursor: default;
+  }
+
+  .dev-mark {
+    width: 16px;
+    flex: none;
+    text-align: center;
+    font-size: 11px;
+    color: var(--accent);
+  }
+
+  .links .run {
+    flex: none;
+    padding: 0 8px;
+  }
+
+  /* 開発サーバーの状態。押せない札 */
+  .state-tag {
+    align-self: center;
+    flex: none;
+    font-size: 11px;
+    color: var(--ink-2);
+    cursor: default;
+  }
+
+  .state-tag.on {
+    color: var(--st-good);
+  }
+
+  /* どのファイルに書いてあるか。押せない札なので、枠の無い平らな形にする */
+  .file-tag {
+    align-self: center;
+    flex: none;
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 3px;
+    background: var(--surface-2);
+    color: var(--ink-2);
+    cursor: default;
   }
 
   .links .x {

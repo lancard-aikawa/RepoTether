@@ -26,7 +26,8 @@
 - **日報** — 日報 / 週報の Markdown をプレビューを見ながら手直しし、コピー・保存
 - **リモート** — GitHub (GitHub CLI のログインを借りられる) / Gogs / Gitea の一覧と照合し、未クローンのものはクローンできる
 
-リポジトリは読むだけ。書き込むのは、自分で操作したとき (クローン・pull・safe.directory の追加・任意の git fetch) だけ。
+リポジトリは読むだけ。書き込むのは、自分で操作したとき (クローン・pull・safe.directory の追加・任意の git fetch・repotether.toml の雛形の作成) だけ。
+repotether.toml に書いた開発サーバーの起動も、自分で押して、コマンドを確かめたときだけ。
 トークンは設定ファイルに書かず、Windows の資格情報マネージャーに置く。
 
 ## Offstage (同じリポジトリの別アプリ)

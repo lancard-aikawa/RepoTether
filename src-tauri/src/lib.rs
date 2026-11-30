@@ -515,6 +515,43 @@ fn read_readme(path: String) -> Result<Option<Readme>, String> {
     Ok(None)
 }
 
+/// リポジトリの根の repotether.toml / repotether.local.toml (関連ページと開発サーバー)。無ければ中身が空
+#[tauri::command]
+fn read_project_file(path: String) -> Result<core::projectfile::ProjectFile, String> {
+    let dir = Path::new(&path);
+    if !dir.is_absolute() || !dir.is_dir() {
+        return Err(format!("フォルダではありません: {path}"));
+    }
+    Ok(core::projectfile::read(dir))
+}
+
+/// repotether.toml の雛形 (package.json・vite.config・firebase.json・wrangler の設定と、アプリで登録した関連ページから)
+#[tauri::command]
+fn suggest_project_file(path: String, links: Vec<(String, String)>) -> Result<String, String> {
+    let dir = Path::new(&path);
+    if !dir.is_absolute() || !dir.is_dir() {
+        return Err(format!("フォルダではありません: {path}"));
+    }
+    Ok(core::projectfile::suggest(dir, &links))
+}
+
+#[derive(serde::Serialize)]
+struct Created {
+    path: String,
+    notes: Vec<String>,
+}
+
+/// 雛形を書き出す (自分で「作成」を押したときだけ)。すでにあれば書かない
+#[tauri::command]
+fn create_project_file(path: String, local: bool, content: String, exclude: bool) -> Result<Created, String> {
+    let dir = Path::new(&path);
+    if !dir.is_absolute() || !dir.is_dir() {
+        return Err(format!("フォルダではありません: {path}"));
+    }
+    let (path, notes) = core::projectfile::create(dir, local, &content, exclude)?;
+    Ok(Created { path: util::display_path(&path), notes })
+}
+
 /// プロジェクトのアイコン (フォルダの中のアプリのアイコンらしい画像) の中身。無ければ空。
 /// 画像の種類は画面の側で中身から見分ける
 #[tauri::command]
@@ -560,6 +597,55 @@ fn existing_dir(path: &str) -> Result<PathBuf, String> {
         return Err(format!("フォルダがありません: {path}"));
     }
     Ok(p)
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DevStart {
+    started: bool,
+    /// まだ確かめていないコマンドなら、確かめたあと設定の devApproved に入れるキー
+    approval_key: Option<String>,
+}
+
+/// repotether.toml の [[dev]] の index 番目を、選んだ端末で起動する。
+/// command は画面が見せたもの。ファイルを読み直して食い違えば起動しない (見せたものと違うものを動かさない)。
+/// 確かめていないコマンドは起動せず、キーを返す (画面が確かめて設定に入れてから、もう一度呼ぶ)
+#[tauri::command]
+fn dev_start(
+    state: State<AppState>,
+    path: String,
+    index: usize,
+    command: String,
+    terminal: Option<String>,
+) -> Result<DevStart, String> {
+    let dir = existing_dir(&path)?;
+    let file = core::projectfile::read(&dir);
+    let d = file.dev.get(index).ok_or("開発サーバーの書き込みが見つかりません。詳細パネルを開き直してください")?;
+    if d.command != command {
+        return Err(format!("{} の command が変わりました。詳細パネルを開き直してください", d.file));
+    }
+    if d.command.is_empty() {
+        return Err("command が書いてないので起動できません".into());
+    }
+    let key = core::projectfile::approval_key(&dir, d.cwd.as_deref(), &d.command);
+    if !state.config.lock().unwrap().dev_approved.contains(&key) {
+        return Ok(DevStart { started: false, approval_key: Some(key) });
+    }
+    let cwd = core::projectfile::resolve_cwd(&dir, d.cwd.as_deref())?;
+    launch::terminal_line(&cwd, terminal.as_deref().unwrap_or(""), &d.command)?;
+    Ok(DevStart { started: true, approval_key: None })
+}
+
+/// URL ごとに、手元のポートで何かが待ち受けているか。手元の URL でなければ null
+#[tauri::command]
+async fn ports_open(urls: Vec<String>) -> Result<Vec<Option<bool>>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        urls.iter()
+            .map(|u| core::projectfile::local_port(u).map(core::projectfile::port_open))
+            .collect()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// そのフォルダで claude を起動する (選んだ端末で)
@@ -926,6 +1012,11 @@ pub fn run() {
             save_text_with_dialog,
             open_credential_manager,
             read_readme,
+            read_project_file,
+            suggest_project_file,
+            create_project_file,
+            dev_start,
+            ports_open,
             repo_icon,
             check_gh,
             list_terminals,

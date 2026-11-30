@@ -11,6 +11,7 @@ pub mod lockwatch;
 pub mod model;
 pub mod offstage;
 pub mod pagetitle;
+pub mod projectfile;
 pub mod remote;
 pub mod secrets;
 pub mod sessions;

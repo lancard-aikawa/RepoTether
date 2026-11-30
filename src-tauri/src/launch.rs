@@ -236,9 +236,20 @@ mod windows {
     /// program と args は safe_args を通った英数字・ハイフンだけ
     pub fn terminal_run(dir: &Path, kind: &str, program: &str, args: &[&str]) -> Result<(), String> {
         let line = safe_args(&[&[program][..], args].concat())?;
-        let for_cmd = cmd_line(&line);
+        terminal_line(dir, kind, &line)
+    }
+
+    /// 選んだ端末で dir を開き、1 行のコマンドをシェルで動かす (終わっても窓は残す)。
+    /// line はシェルにそのまま渡るので、利用者が確かめたもの (開発サーバーの起動の確認を通ったもの) だけを渡す
+    pub fn terminal_line(dir: &Path, kind: &str, line: &str) -> Result<(), String> {
+        if line.trim().is_empty() || line.contains(['\n', '\r', '\0']) {
+            return Err("コマンドは 1 行にしてください".into());
+        }
+        let for_cmd = cmd_line(line);
+        // wt.exe は引数の ; をコマンドの区切りとして読むので、行に ; があれば Windows Terminal に渡さない
+        let wt_ok = wt_can_take(dir) && !line.contains(';');
         match kind {
-            "" | "wt" if !wt_can_take(dir) => console("cmd.exe", &["/K", &for_cmd], dir),
+            "" | "wt" if !wt_ok => console("cmd.exe", &["/K", &for_cmd], dir),
             "" | "wt" => {
                 let mut wt = Command::new("wt.exe");
                 wt.arg("-d").arg(dir).args(["cmd", "/K", &for_cmd]);
@@ -250,8 +261,8 @@ mod windows {
                 }
                 console("cmd.exe", &["/K", &for_cmd], dir)
             }
-            "pwsh" => console("pwsh.exe", &["-NoExit", "-Command", &line], dir),
-            "powershell" => console("powershell.exe", &["-NoExit", "-Command", &line], dir),
+            "pwsh" => console("pwsh.exe", &["-NoExit", "-Command", line], dir),
+            "powershell" => console("powershell.exe", &["-NoExit", "-Command", line], dir),
             "cmd" => console("cmd.exe", &["/K", &for_cmd], dir),
             "gitbash" => {
                 let bash = git_bash()
@@ -338,8 +349,16 @@ mod macos {
     }
 
     /// ターミナルの新しいウィンドウで dir に移動してコマンドを動かす (iTerm を選んでいてもターミナルで)
-    pub fn terminal_run(dir: &Path, _kind: &str, program: &str, args: &[&str]) -> Result<(), String> {
+    pub fn terminal_run(dir: &Path, kind: &str, program: &str, args: &[&str]) -> Result<(), String> {
         let line = safe_args(&[&[program][..], args].concat())?;
+        terminal_line(dir, kind, &line)
+    }
+
+    /// line はシェルにそのまま渡るので、利用者が確かめたものだけを渡す
+    pub fn terminal_line(dir: &Path, _kind: &str, line: &str) -> Result<(), String> {
+        if line.trim().is_empty() || line.contains(['\n', '\r', '\0']) {
+            return Err("コマンドは 1 行にしてください".into());
+        }
         let out = clean_env(
             Command::new("osascript")
                 .args(["-e", "on run argv"])
@@ -347,7 +366,7 @@ mod macos {
                 .args(["-e", "tell application \"Terminal\" to activate"])
                 .args(["-e", "end run"])
                 .arg(dir)
-                .arg(&line),
+                .arg(line),
         )
         .output()
         .map_err(|e| e.to_string())?;
@@ -383,6 +402,10 @@ mod other {
     }
 
     pub fn terminal_run(_dir: &Path, _kind: &str, _program: &str, _args: &[&str]) -> Result<(), String> {
+        Err("この OS では端末を開けません".into())
+    }
+
+    pub fn terminal_line(_dir: &Path, _kind: &str, _line: &str) -> Result<(), String> {
         Err("この OS では端末を開けません".into())
     }
 
@@ -499,6 +522,14 @@ mod external_args_tests {
 #[cfg(test)]
 mod safe_args_tests {
     use super::*;
+
+    #[test]
+    fn terminal_line_takes_one_line_only() {
+        let dir = std::env::temp_dir();
+        assert!(terminal_line(&dir, "", "pnpm dev\ncalc").is_err());
+        assert!(terminal_line(&dir, "", "pnpm dev\r").is_err());
+        assert!(terminal_line(&dir, "", "  ").is_err());
+    }
 
     #[test]
     fn only_plain_tokens_reach_the_shell() {

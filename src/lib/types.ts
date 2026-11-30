@@ -160,6 +160,8 @@ export interface Config {
   retired: string[];
   /** 確定した言語の版。LocalRepo.id -> 言語 (php / node) -> 版 */
   runtimes: Record<string, Record<string, string>>;
+  /** 起動を確かめた開発サーバーのコマンド (repotether.toml の [[dev]])。キーは Rust の projectfile::approval_key */
+  devApproved: string[];
 }
 
 export interface Link {

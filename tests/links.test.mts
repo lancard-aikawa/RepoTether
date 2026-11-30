@@ -1,7 +1,7 @@
 // 関連ページ (src/lib/links.ts) のテスト。`pnpm test` で実行する
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { hostOf, normalizeUrl, titleCandidate } from "../src/lib/links.ts";
+import { barItems, hostOf, normalizeUrl, titleCandidate } from "../src/lib/links.ts";
 
 test("normalizeUrl: http / https だけを通し、スキームが無ければ https を補う", () => {
   assert.equal(normalizeUrl(" https://resend.com/emails "), "https://resend.com/emails");
@@ -24,4 +24,36 @@ test("titleCandidate: 取れたタイトルを使い、空やログイン画面�
   // "login" を含むだけの語は巻き込まない
   assert.equal(titleCandidate("Blogging tips", "https://example.com/"), "Blogging tips");
   assert.equal(hostOf("not a url"), "not a url");
+});
+
+test("barItems: 開発 → ファイル → アプリの設定の順で、同じ URL は前のものを残す", () => {
+  const items = barItems(
+    {
+      dev: [
+        { name: "開発", url: "http://localhost:11420", command: "pnpm dev", file: "repotether.toml" },
+        { name: "URL なし", url: null, command: "pnpm emu", file: "repotether.toml" },
+      ],
+      links: [
+        { name: "本番", url: "https://Example.com", file: "repotether.toml" },
+        { name: "管理", url: "https://admin.example.com/x/", file: "repotether.local.toml" },
+      ],
+    },
+    [
+      { title: "同じ本番", url: "https://example.com/" },
+      { title: "同じ管理", url: "https://admin.example.com/x" },
+      { title: "Resend", url: "https://resend.com/emails" },
+    ],
+  );
+  assert.deepEqual(
+    items.map((x) => [x.kind, x.name, x.file]),
+    [
+      ["dev", "開発", "repotether.toml"],
+      ["link", "本番", "repotether.toml"],
+      ["link", "管理", "repotether.local.toml"],
+      ["link", "Resend", null],
+    ],
+  );
+  assert.equal(items[0].command, "pnpm dev");
+  assert.equal(items[0].devIndex, 0, "起動に使う [[dev]] の番号 (URL の無いものを飛ばしても元の番号)");
+  assert.deepEqual(barItems(null, []), []);
 });

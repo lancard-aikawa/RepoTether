@@ -50,6 +50,9 @@ pub struct Config {
     pub retired: Vec<String>,
     /// 確定した言語の版。LocalRepo.id → 言語 (php / node) → 版 ("8.2.20")。LockWatch の targets.json の runtimes
     pub runtimes: BTreeMap<String, BTreeMap<String, String>>,
+    /// 起動を確かめた開発サーバーのコマンド (repotether.toml の [[dev]])。projectfile::approval_key の形。
+    /// フォルダ・作業フォルダ・コマンドのどれかが変われば、もう一度確かめる
+    pub dev_approved: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -143,6 +146,7 @@ impl Default for Config {
             share_locations: vec![],
             retired: vec![],
             runtimes: BTreeMap::new(),
+            dev_approved: vec![],
         }
     }
 }
