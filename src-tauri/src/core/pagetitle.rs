@@ -54,16 +54,98 @@ async fn read_capped(resp: &mut reqwest::Response) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
+/// 外 (インターネット) のアドレスか。手元・LAN・リンクローカル・CGNAT などは外ではない
+pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v) => {
+            let o = v.octets();
+            !(v.is_loopback()
+                || v.is_private()
+                || v.is_link_local()
+                || v.is_unspecified()
+                || v.is_broadcast()
+                || v.is_documentation()
+                || v.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || o[0] >= 240)
+        }
+        IpAddr::V6(v) => {
+            if let Some(v4) = v.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let s = v.segments();
+            !(v.is_loopback()
+                || v.is_unspecified()
+                || v.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+/// リポジトリのファイル (repotether.toml) に書いてあった URL のアイコン。
+/// 人の書いた URL を勝手に取りに行くので、icon より狭くする:
+/// - 取るのはサイト直下の /favicon.ico だけ (書いてあるパスや問い合わせは送らない。ページも読まない)
+/// - 名前を引いた先が外のアドレスのときだけ。引いたアドレスに固定してつなぐ (取る間に向き先を変えられないように)
+/// - リダイレクトは追わない
+pub async fn icon_untrusted(url: &str, cache_dir: &Path) -> Vec<u8> {
+    let Ok(page) = reqwest::Url::parse(url.trim()) else { return vec![] };
+    let (true, Some(host), Some(port)) =
+        (matches!(page.scheme(), "http" | "https"), page.host_str().map(str::to_string), page.port_or_known_default())
+    else {
+        return vec![];
+    };
+    let file = cache_dir.join(cache_name(&page, &host));
+    if let Some(b) = std::fs::read(&file).ok().filter(|b| is_image(b)) {
+        return b;
+    }
+    let lookup = host.trim_matches(['[', ']']).to_string();
+    let addrs = tokio::task::spawn_blocking(move || {
+        use std::net::ToSocketAddrs;
+        (lookup.as_str(), port).to_socket_addrs().map(|a| a.collect::<Vec<_>>()).unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+    // 1 つでも外でないアドレスがあれば取らない
+    if addrs.is_empty() || addrs.iter().any(|a| !is_public_ip(a.ip())) {
+        return vec![];
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (compatible; RepoTether)")
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve(&host, addrs[0])
+        .build()
+    else {
+        return vec![];
+    };
+    let Some(bytes) = (match page.join("/favicon.ico") {
+        Ok(u) => get_image(&client, u).await,
+        Err(_) => None,
+    }) else {
+        return vec![];
+    };
+    if std::fs::create_dir_all(cache_dir).is_ok() {
+        let _ = std::fs::write(&file, &bytes);
+    }
+    bytes
+}
+
+fn cache_name(page: &reqwest::Url, host: &str) -> String {
+    format!("{}_{}_{}", page.scheme(), host, page.port_or_known_default().unwrap_or(0))
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+        .collect()
+}
+
 /// url のサイトのアイコン (favicon) の中身。無い・取れないときは空。
 /// サイト (スキーム・ホスト・ポート) ごとに cache_dir に残し、次からはネットワークにつながない
 pub async fn icon(url: &str, cache_dir: &Path) -> Vec<u8> {
     let Ok(page) = reqwest::Url::parse(url.trim()) else { return vec![] };
     let (true, Some(host)) = (matches!(page.scheme(), "http" | "https"), page.host_str()) else { return vec![] };
-    let name: String = format!("{}_{}_{}", page.scheme(), host, page.port_or_known_default().unwrap_or(0))
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
-        .collect();
-    let file = cache_dir.join(name);
+    let file = cache_dir.join(cache_name(&page, host));
     if let Some(b) = std::fs::read(&file).ok().filter(|b| is_image(b)) {
         return b;
     }
@@ -188,6 +270,33 @@ fn decode_entities(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_internet_addresses_are_public() {
+        for a in ["8.8.8.8", "140.82.112.3", "2606:4700::1111"] {
+            assert!(is_public_ip(a.parse().unwrap()), "{a}");
+        }
+        for a in [
+            "127.0.0.1", "10.0.0.1", "172.16.5.4", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0",
+            "255.255.255.255", "::1", "::", "fd00::1", "fe80::1", "::ffff:192.168.1.1",
+        ] {
+            assert!(!is_public_ip(a.parse().unwrap()), "{a}");
+        }
+    }
+
+    #[tokio::test]
+    async fn untrusted_icon_does_not_touch_local_addresses() {
+        // 手元で待ち受けて、つながってきたら記録する
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let dir = std::env::temp_dir().join(format!("repotether-untrusted-icon-{}", std::process::id()));
+        for url in [format!("http://127.0.0.1:{port}/admin?do=x"), format!("http://localhost:{port}/")] {
+            assert!(icon_untrusted(&url, &dir).await.is_empty());
+        }
+        assert!(l.accept().is_err(), "手元のアドレスにはつながない");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn takes_the_first_title_and_tidies_it() {

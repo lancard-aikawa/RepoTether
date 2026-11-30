@@ -904,9 +904,15 @@ async fn page_title(url: String) -> Result<String, String> {
 /// 関連ページのサイトのアイコン (favicon) の中身。無ければ空。一度取ったものはキャッシュのフォルダに残す。
 /// 画像の種類は画面の側で中身から見分ける
 #[tauri::command]
-async fn page_icon(app: AppHandle, url: String) -> tauri::ipc::Response {
+async fn page_icon(app: AppHandle, url: String, untrusted: Option<bool>) -> tauri::ipc::Response {
     let dir = app.state::<AppState>().cache_dir.join("favicons");
-    tauri::ipc::Response::new(core::pagetitle::icon(&url, &dir).await)
+    // repotether.toml に書いてあった URL (人が書いたかもしれない) は、外のサイトの /favicon.ico だけを取る
+    let bytes = if untrusted.unwrap_or(false) {
+        core::pagetitle::icon_untrusted(&url, &dir).await
+    } else {
+        core::pagetitle::icon(&url, &dir).await
+    };
+    tauri::ipc::Response::new(bytes)
 }
 
 /// 設定の外部ツール (id で選ぶ) を、フォルダを渡して起動する。

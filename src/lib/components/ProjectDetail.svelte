@@ -774,7 +774,7 @@
           {#each projectFile.links as l (l.url)}
             <li>
               <button class="page" onclick={() => openLink(l.url)} title="{l.url} をブラウザで開く">
-                {#await api.linkIcon(l.url)}
+                {#await api.linkIcon(l.url, true)}
                   <span class="favicon"></span>
                 {:then src}
                   {#if src}<img class="favicon" {src} alt="" />{:else}<span class="favicon none"></span>{/if}

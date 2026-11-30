@@ -126,6 +126,14 @@ pub fn merge(out: &mut ProjectFile, file: &str, text: &str) {
         out.links.push(FileLink { name, url, file: file.to_string() });
     }
     for (i, d) in raw.dev.into_iter().enumerate() {
+        // 確かめの画面で見えるものと、動くものを食い違わせない
+        if let Some(c) = [d.command.as_str(), d.cwd.as_deref().unwrap_or(""), d.url.as_deref().unwrap_or("")]
+            .iter()
+            .find_map(|s| s.chars().find(|c| is_hidden(*c)))
+        {
+            out.problems.push(format!("{file}: [[dev]] の {} 番目: 見えない文字 (U+{:04X}) が入っているので使いません", i + 1, c as u32));
+            continue;
+        }
         let command = d.command.trim().to_string();
         let url = match d.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             None => None,
@@ -145,6 +153,14 @@ pub fn merge(out: &mut ProjectFile, file: &str, text: &str) {
         let cwd = d.cwd.as_deref().and_then(non_empty);
         out.dev.push(DevEntry { name, command, cwd, url, file: file.to_string() });
     }
+}
+
+/// 画面では見えない (か、見え方を変える) 文字。制御文字・書字方向の制御・幅の無い文字など
+fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c as u32,
+            0x00AD | 0x034F | 0x061C | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180E | 0x3164 | 0xFEFF | 0xFFA0
+            | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0xFFF0..=0xFFFB | 0xE0000..=0xE0FFF)
 }
 
 fn non_empty(s: &str) -> Option<String> {
@@ -640,6 +656,20 @@ mod tests {
         assert!(f.links.is_empty());
         assert!(f.dev.is_empty(), "command も正しい url も無いものは捨てる");
         assert_eq!(f.problems.len(), 5, "{:?}", f.problems);
+    }
+
+    #[test]
+    fn dev_with_hidden_characters_is_not_used() {
+        // 右から左への上書き (U+202E)・幅の無い空白・タブ・ESC
+        for cmd in ["pnpm dev \u{202E}clac", "pnpm\u{200B} dev", "pnpm dev\t& calc", "pnpm dev \u{1b}[8m& calc"] {
+            let f = parse(&format!("[[dev]]\ncommand = {}\nurl = \"http://localhost:5173\"", toml::Value::String(cmd.into())));
+            assert!(f.dev.is_empty(), "{cmd:?}");
+            assert!(f.problems[0].contains("見えない文字"), "{:?}", f.problems);
+        }
+        let f = parse("[[dev]]\ncommand = \"pnpm dev\"\ncwd = \"web\u{2066}\"");
+        assert!(f.dev.is_empty());
+        let f = parse("[[dev]]\ncommand = \"pnpm dev -- --host 開発.local\"");
+        assert_eq!(f.dev.len(), 1, "日本語はそのまま使える");
     }
 
     #[test]

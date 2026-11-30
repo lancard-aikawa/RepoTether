@@ -80,7 +80,7 @@
             <span class="dot {st}" role="img" aria-label={st === "on" ? "動いている" : st === "wait" ? "起動中" : "止まっている"}></span>
           {/if}
         {:else}
-          {#await api.linkIcon(x.url)}
+          {#await api.linkIcon(x.url, x.file != null)}
             <span class="favicon"></span>
           {:then src}
             {#if src}<img class="favicon" {src} alt="" />{:else}<span class="favicon none"></span>{/if}

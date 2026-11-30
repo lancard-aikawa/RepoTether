@@ -699,24 +699,29 @@ const linkIconCache = new Map<string, Promise<string | null>>();
 
 /**
  * 関連ページのサイトのアイコン (favicon。表示用の URL)。無ければ null。
- * サイト (origin) ごとに、アプリを閉じるまで覚えておく
+ * サイト (origin) ごとに、アプリを閉じるまで覚えておく。
+ * untrusted は repotether.toml に書いてあった URL (人が書いたかもしれない)。外のサイトの /favicon.ico だけを取る
  */
-export function linkIcon(url: string): Promise<string | null> {
+export function linkIcon(url: string, untrusted = false): Promise<string | null> {
   let origin: string;
   try {
     origin = new URL(url).origin;
   } catch {
     return Promise.resolve(null);
   }
-  let p = linkIconCache.get(origin);
+  // 信頼できない URL は取り方が狭い (取れないことがある) ので、覚えておく先を分ける
+  const key = untrusted ? `untrusted:${origin}` : origin;
+  let p = linkIconCache.get(key);
   if (!p) {
     p = (async () => {
       if (!inTauri) return hooks().__mockLinkIcons?.[origin] ?? null;
-      const bytes = new Uint8Array(await call<ArrayBuffer>("page_icon", { url }));
+      // 信頼できない URL は、書いてあるパスや問い合わせを渡さない (サイトだけ)
+      const args = untrusted ? { url: origin, untrusted: true } : { url };
+      const bytes = new Uint8Array(await call<ArrayBuffer>("page_icon", args));
       const type = bytes.length ? imageType(bytes) : null;
       return type ? URL.createObjectURL(new Blob([bytes], { type })) : null;
     })().catch(() => null);
-    linkIconCache.set(origin, p);
+    linkIconCache.set(key, p);
   }
   return p;
 }
