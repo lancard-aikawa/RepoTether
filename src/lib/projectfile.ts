@@ -10,6 +10,7 @@ export const PROJECT_FILE_RULE = `## 関連ページと開発サーバーの URL
 - 共有のリポジトリ (ほかの人も触るもの) には \`repotether.toml\` を置かず、\`repotether.local.toml\` だけにする
 - 名前は単語 1 つ (本番・管理・開発・Emu など)。URL は http / https だけ。トークンや鍵の入った URL は書かない
 - ポートは設定ファイル (vite.config・package.json・firebase.json など) と同じ番号にする
+- \`\\\` を含む値 (Windows のパス) は単引用符で書く (\`command = 'scripts\\rb.cmd serve'\`)。二重引用符の中では \`\\r\` などが改行の意味になり、RepoTether はその行を使わない
 
 \`\`\`toml
 [[link]]
