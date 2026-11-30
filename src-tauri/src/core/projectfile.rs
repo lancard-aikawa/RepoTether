@@ -248,23 +248,83 @@ pub fn port_open(port: u16) -> bool {
 /// 雛形に入れる 1 つ (見つけた理由を添える)
 struct Found {
     why: String,
-    body: String,
+    item: Item,
+}
+
+enum Item {
+    Link { name: String, url: String },
+    Dev { name: String, command: String, cwd: Option<String>, url: Option<String> },
 }
 
 fn q(s: &str) -> String {
     toml::Value::String(s.to_string()).to_string()
 }
 
-fn link_block(why: &str, name: &str, url: &str) -> Found {
-    Found { why: why.to_string(), body: format!("[[link]]\nname = {}\nurl  = {}\n", q(name), q(url)) }
+impl Found {
+    fn link(why: String, name: &str, url: &str) -> Self {
+        Found { why, item: Item::Link { name: name.into(), url: url.into() } }
+    }
+
+    fn dev(why: String, name: &str, command: &str, at: &Sub, url: Option<String>) -> Self {
+        Found { why, item: Item::Dev { name: name.into(), command: command.into(), cwd: at.cwd.clone(), url } }
+    }
+
+    fn url(&self) -> Option<&str> {
+        match &self.item {
+            Item::Link { url, .. } => Some(url),
+            Item::Dev { url, .. } => url.as_deref(),
+        }
+    }
+
+    fn body(&self) -> String {
+        match &self.item {
+            Item::Link { name, url } => format!("[[link]]\nname = {}\nurl  = {}\n", q(name), q(url)),
+            Item::Dev { name, command, cwd, url } => {
+                let cwd = cwd.as_deref().map(|c| format!("cwd     = {}\n", q(c))).unwrap_or_default();
+                let url = match url {
+                    Some(u) => format!("url     = {}\n", q(u)),
+                    None => "# url     = \"http://localhost:<ポート>\"   # ポートが分からなかった\n".to_string(),
+                };
+                format!("[[dev]]\nname    = {}\ncommand = {}\n{cwd}{url}", q(name), q(command))
+            }
+        }
+    }
 }
 
-fn dev_block(why: &str, name: &str, command: &str, url: Option<&str>) -> Found {
-    let url = match url {
-        Some(u) => format!("url     = {}\n", q(u)),
-        None => "# url     = \"http://localhost:<ポート>\"   # ポートが分からなかった\n".to_string(),
-    };
-    Found { why: why.to_string(), body: format!("[[dev]]\nname    = {}\ncommand = {}\n{url}", q(name), q(command)) }
+/// 探す場所。根か、根の直下のフォルダ (server/ や web/ に開発サーバーを置くリポジトリがある)
+struct Sub {
+    dir: std::path::PathBuf,
+    /// 直下のフォルダの名前。根なら None
+    cwd: Option<String>,
+}
+
+impl Sub {
+    /// 理由に書くファイルの名前 (直下のフォルダなら "server/package.json")
+    fn file(&self, name: &str) -> String {
+        match &self.cwd {
+            Some(c) => format!("{c}/{name}"),
+            None => name.to_string(),
+        }
+    }
+}
+
+/// 根と、根の直下のフォルダ (作ったものや依存の置き場は見ない)
+fn places(dir: &Path) -> Vec<Sub> {
+    const SKIP: &[&str] = &["node_modules", "target", "dist", "build", "out", "vendor", "venv", "__pycache__"];
+    let mut subs: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| !n.starts_with('.') && !SKIP.contains(&n.to_ascii_lowercase().as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
+    subs.sort();
+    subs.truncate(40);
+    let mut out = vec![Sub { dir: dir.to_path_buf(), cwd: None }];
+    out.extend(subs.into_iter().map(|n| Sub { dir: dir.join(&n), cwd: Some(n) }));
+    out
 }
 
 fn read_text(dir: &Path, name: &str) -> Option<String> {
@@ -281,7 +341,8 @@ fn first_num(re: &str, text: &str) -> Option<u16> {
 }
 
 /// package.json の dev スクリプトから開発サーバーを探す
-fn from_package_json(dir: &Path, out: &mut Vec<Found>) {
+fn from_package_json(at: &Sub, out: &mut Vec<Found>) {
+    let dir = at.dir.as_path();
     let Some(text) = read_text(dir, "package.json") else { return };
     let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else { return };
     let scripts = json.get("scripts").and_then(|s| s.as_object());
@@ -302,14 +363,15 @@ fn from_package_json(dir: &Path, out: &mut Vec<Found>) {
     };
     let command = if pm == "npm run" && key == "start" { "npm start".to_string() } else { format!("{pm} {key}") };
 
-    // ポート: スクリプトの --port → vite.config の port → 道具の既定
-    let mut why = format!("package.json の scripts.{key}");
+    // ポート: スクリプトの --port → vite.config の port → wrangler の dev.port → 道具の既定
+    let pkg = at.file("package.json");
+    let mut why = format!("{pkg} の scripts.{key}");
     let port = first_num(r"--port[= ](\d{2,5})", &script)
         .or_else(|| first_num(r"(?:^|\s)-p[= ]?(\d{2,5})", &script))
         .or_else(|| {
             ["vite.config.ts", "vite.config.js", "vite.config.mts", "vite.config.mjs"].iter().find_map(|f| {
                 let p = first_num(r"\bport\s*:\s*(\d{2,5})", &read_text(dir, f)?)?;
-                why = format!("package.json の scripts.{key} と {f} の port");
+                why = format!("{pkg} の scripts.{key} と {} の port", at.file(f));
                 Some(p)
             })
         })
@@ -318,18 +380,17 @@ fn from_package_json(dir: &Path, out: &mut Vec<Found>) {
                 return None;
             }
             let (f, p) = wrangler_port(dir)?;
-            why = format!("package.json の scripts.{key} と {f} の dev.port");
+            why = format!("{pkg} の scripts.{key} と {} の dev.port", at.file(f));
             Some(p)
         })
         .or_else(|| {
             let (tool, port) = [("vite", 5173), ("next", 3000), ("astro", 4321), ("nuxt", 3000), ("wrangler", 8787)]
                 .into_iter()
                 .find(|(t, _)| regex::Regex::new(&format!(r"\b{t}\b")).is_ok_and(|r| r.is_match(&script)))?;
-            why = format!("package.json の scripts.{key} ({tool} の既定のポート)");
+            why = format!("{pkg} の scripts.{key} ({tool} の既定のポート)");
             Some(port)
         });
-    let url = port.map(|p| format!("http://localhost:{p}"));
-    out.push(dev_block(&why, "開発", &command, url.as_deref()));
+    out.push(Found::dev(why, "開発", &command, at, port.map(|p| format!("http://localhost:{p}"))));
 }
 
 const WRANGLER_FILES: &[&str] = &["wrangler.toml", "wrangler.jsonc", "wrangler.json"];
@@ -345,60 +406,85 @@ fn wrangler_port(dir: &Path) -> Option<(&'static str, u16)> {
 }
 
 /// firebase.json と .firebaserc から、Hosting の URL・コンソール・Emulator を探す
-fn from_firebase(dir: &Path, out: &mut Vec<Found>) {
+fn from_firebase(at: &Sub, out: &mut Vec<Found>) {
+    let dir = at.dir.as_path();
     let Some(text) = read_text(dir, "firebase.json") else { return };
     let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else { return };
     let rc = read_text(dir, ".firebaserc")
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .and_then(|v| v.pointer("/projects/default")?.as_str().map(str::to_string));
     // .firebaserc が無くても、Flutter の設定 (flutterfire configure が書く) に projectId がある
-    let project = rc.clone().map(|p| (p, ".firebaserc の projects.default")).or_else(|| {
+    let project = rc.clone().map(|p| (p, format!("{} の projects.default", at.file(".firebaserc")))).or_else(|| {
         let re = regex::Regex::new(r#""projectId"\s*:\s*"([a-z0-9-]+)""#).ok()?;
-        Some((re.captures(&text)?[1].to_string(), "firebase.json の projectId"))
+        Some((re.captures(&text)?[1].to_string(), format!("{} の projectId", at.file("firebase.json"))))
     });
     if let (Some(p), true) = (&rc, json.get("hosting").is_some()) {
-        out.push(link_block("firebase.json の hosting と .firebaserc の projects.default", "本番", &format!("https://{p}.web.app")));
+        let why = format!("{} の hosting と {} の projects.default", at.file("firebase.json"), at.file(".firebaserc"));
+        out.push(Found::link(why, "本番", &format!("https://{p}.web.app")));
     }
     if let Some((p, why)) = project {
-        out.push(link_block(why, "管理", &format!("https://console.firebase.google.com/project/{p}/overview")));
+        out.push(Found::link(why, "管理", &format!("https://console.firebase.google.com/project/{p}/overview")));
     }
     if let Some(port) = json.pointer("/emulators/ui/port").and_then(|p| p.as_u64()) {
-        out.push(dev_block("firebase.json の emulators.ui.port", "Emu", "firebase emulators:start", Some(&format!("http://localhost:{port}"))));
+        let why = format!("{} の emulators.ui.port", at.file("firebase.json"));
+        out.push(Found::dev(why, "Emu", "firebase emulators:start", at, Some(format!("http://localhost:{port}"))));
     }
 }
 
 /// wrangler.toml / wrangler.json(c) から、独自ドメインの URL と wrangler dev を探す
-fn from_wrangler(dir: &Path, has_dev: bool, out: &mut Vec<Found>) {
-    let Some((file, text)) = WRANGLER_FILES.iter().find_map(|f| Some((*f, read_text(dir, f)?)))
-    else {
+fn from_wrangler(at: &Sub, has_dev: bool, out: &mut Vec<Found>) {
+    let dir = at.dir.as_path();
+    let Some((file, text)) = WRANGLER_FILES.iter().find_map(|f| Some((*f, read_text(dir, f)?))) else {
         return;
     };
+    let file = at.file(file);
     let re = regex::Regex::new(r#"["']?(?:pattern|route)["']?\s*[=:]\s*["']([A-Za-z0-9.-]+\.[A-Za-z]{2,})[/*"']"#).unwrap();
     let mut seen = vec![];
     for c in re.captures_iter(&text) {
         let host = c[1].to_string();
         if !seen.contains(&host) {
-            out.push(link_block(&format!("{file} の routes"), if seen.is_empty() { "本番" } else { &host }, &format!("https://{host}")));
+            let name = if seen.is_empty() { "本番".to_string() } else { host.clone() };
+            out.push(Found::link(format!("{file} の routes"), &name, &format!("https://{host}")));
             seen.push(host);
         }
     }
     if !has_dev {
         let port = wrangler_port(dir).map(|(_, p)| p).unwrap_or(8787);
-        out.push(dev_block(&format!("{file} (wrangler dev)"), "開発", "npx wrangler dev", Some(&format!("http://localhost:{port}"))));
+        out.push(Found::dev(format!("{file} (wrangler dev)"), "開発", "npx wrangler dev", at, Some(format!("http://localhost:{port}"))));
     }
 }
 
-/// フォルダの中の設定ファイルから、repotether.toml の雛形を作る。
+/// フォルダの中の設定ファイルから、repotether.toml の雛形を作る。根と、根の直下のフォルダを見る。
 /// app_links はアプリの設定で登録してある関連ページ (名前, URL)。ファイルへ移せるように写す
 pub fn suggest(dir: &Path, app_links: &[(String, String)]) -> String {
-    let mut found = vec![];
-    from_package_json(dir, &mut found);
-    let has_dev = !found.is_empty();
-    from_firebase(dir, &mut found);
-    from_wrangler(dir, has_dev, &mut found);
+    let mut found: Vec<Found> = vec![];
+    for at in places(dir) {
+        let mut here = vec![];
+        from_package_json(&at, &mut here);
+        let has_dev = !here.is_empty();
+        from_firebase(&at, &mut here);
+        from_wrangler(&at, has_dev, &mut here);
+        for f in here {
+            // 同じ URL (根と直下の両方に同じ設定があるなど) は前のものだけ
+            if f.url().is_none_or(|u| !found.iter().any(|g| g.url() == Some(u))) {
+                found.push(f);
+            }
+        }
+    }
+    // 開発サーバーが 2 つ以上あれば、直下のフォルダのものはフォルダの名前で呼ぶ (名前が重ならないように)
+    let devs = found.iter().filter(|f| matches!(&f.item, Item::Dev { name, .. } if name == "開発")).count();
+    if devs > 1 {
+        for f in &mut found {
+            if let Item::Dev { name, cwd: Some(c), .. } = &mut f.item {
+                if name == "開発" {
+                    *name = c.clone();
+                }
+            }
+        }
+    }
     for (name, url) in app_links {
-        if web_url(url).is_some() && !found.iter().any(|f| f.body.contains(&q(url))) {
-            found.push(link_block("アプリで登録してある関連ページ", name, url));
+        if web_url(url).is_some() && !found.iter().any(|f| f.url() == Some(url.as_str())) {
+            found.push(Found::link("アプリで登録してある関連ページ".into(), name, url));
         }
     }
 
@@ -418,9 +504,9 @@ pub fn suggest(dir: &Path, app_links: &[(String, String)]) -> String {
     let mut last = String::new();
     for f in found {
         if f.why == last {
-            s.push_str(&format!("\n{}", f.body));
+            s.push_str(&format!("\n{}", f.body()));
         } else {
-            s.push_str(&format!("\n# {}\n{}", f.why, f.body));
+            s.push_str(&format!("\n# {}\n{}", f.why, f.body()));
             last = f.why;
         }
     }
@@ -572,6 +658,38 @@ mod tests {
         merge(&mut f, "x", &suggest(&d, &[]));
         assert_eq!(f.links[0].url, "https://app.example.com");
         assert_eq!(f.dev[0].url.as_deref(), Some("http://localhost:18787"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn suggest_looks_one_folder_down() {
+        // VirtualTown の形: 根の package.json に dev が無く、server/ に wrangler dev がある
+        let d = temp("sub");
+        std::fs::write(d.join("package.json"), r#"{"scripts":{"build":"node tools/build.mjs"}}"#).unwrap();
+        std::fs::create_dir_all(d.join("server")).unwrap();
+        std::fs::write(d.join("server/package.json"), r#"{"scripts":{"dev":"wrangler dev --port 20003"}}"#).unwrap();
+        std::fs::write(d.join("server/wrangler.jsonc"), "{ \"dev\": { \"port\": 20003 } }").unwrap();
+        // 依存の置き場は見ない
+        std::fs::create_dir_all(d.join("node_modules/x")).unwrap();
+        std::fs::write(d.join("node_modules/package.json"), r#"{"scripts":{"dev":"vite"}}"#).unwrap();
+        let s = suggest(&d, &[]);
+        let mut f = ProjectFile::default();
+        merge(&mut f, "x", &s);
+        assert!(f.problems.is_empty(), "{:?}", f.problems);
+        assert_eq!(f.dev.len(), 1, "{s}");
+        assert_eq!(f.dev[0].name, "開発", "1 つだけなら「開発」");
+        assert_eq!(f.dev[0].command, "npm run dev");
+        assert_eq!(f.dev[0].cwd.as_deref(), Some("server"));
+        assert_eq!(f.dev[0].url.as_deref(), Some("http://localhost:20003"));
+        assert!(s.contains("server/package.json の scripts.dev"), "{s}");
+        assert!(resolve_cwd(&d, f.dev[0].cwd.as_deref()).is_ok());
+
+        // 根にも dev があれば、直下のものはフォルダの名前で呼ぶ
+        std::fs::write(d.join("package.json"), r#"{"scripts":{"dev":"vite --port 20010"}}"#).unwrap();
+        let mut f = ProjectFile::default();
+        merge(&mut f, "x", &suggest(&d, &[]));
+        let names: Vec<_> = f.dev.iter().map(|x| (x.name.as_str(), x.cwd.as_deref())).collect();
+        assert_eq!(names, vec![("開発", None), ("server", Some("server"))]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
