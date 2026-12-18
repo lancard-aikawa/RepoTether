@@ -51,6 +51,8 @@ export interface Project {
   /** 対応するリモートがフォーク / アーカイブ済みか */
   isFork: boolean;
   isArchived: boolean;
+  /** フォルダがもう無い (git 以外のもので、セッションのフォルダを消したもの。消した worktree など) */
+  missing: boolean;
   /** 未コミットの変更があるとき、変更したファイルの一番新しい更新時刻 */
   lastEditAt: number | null;
   leftovers: Leftover[];
@@ -128,6 +130,7 @@ export function buildProjects(snap: Snapshot, cfg: Config, opt: BuildOptions): P
           lastPushAt: null,
           isFork: false,
           isArchived: false,
+          missing: false,
           lastEditAt: null,
           leftovers: [],
           hidden: hidden.has(repo.id),
@@ -163,6 +166,7 @@ export function buildProjects(snap: Snapshot, cfg: Config, opt: BuildOptions): P
           lastPushAt: null,
           isFork: false,
           isArchived: false,
+          missing: false,
           lastEditAt: null,
           leftovers: [],
           hidden: hidden.has(r.key),
@@ -206,6 +210,7 @@ export function buildProjects(snap: Snapshot, cfg: Config, opt: BuildOptions): P
           lastEditAt: null,
           leftovers: [],
           hidden: hidden.has(`folder:${key}`),
+          missing: sessions.every((s) => !!s.cwdMissing),
         },
         opt,
       ),

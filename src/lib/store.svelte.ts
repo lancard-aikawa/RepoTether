@@ -59,6 +59,8 @@ export const prefs = $state({
   reportView: "split" as ReportViewMode,
   /** 未クローンのフォーク・アーカイブを状態タブで隠す */
   hideForkArchived: false,
+  /** フォルダがもう無いもの (消した worktree など) を状態タブで隠す */
+  hideMissing: true,
   /** 自動更新の間隔 (分)。0 はしない。ローカル = リポジトリ・コミット・セッション、リモート = GitHub / Gogs の一覧 */
   autoLocalMin: 15,
   autoRemoteMin: 60,

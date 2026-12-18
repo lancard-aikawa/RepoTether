@@ -78,6 +78,8 @@ export interface Session {
   gitBranch: string | null;
   /** ログのあるフォルダの名前 (~/.claude/projects/<これ>/)。SessionVault の検査に渡す */
   projectDir: string | null;
+  /** リポジトリの外のセッションで、cwd のフォルダがもう無い。古い版のキャッシュには無い */
+  cwdMissing?: boolean;
 }
 
 /** SessionVault の verify が返す 1 件 */

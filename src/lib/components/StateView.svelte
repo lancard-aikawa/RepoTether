@@ -113,6 +113,7 @@
         (visibility === "all" ? true : visibility === "hidden" ? p.hidden : !p.hidden) &&
         // クローンして作業しているフォークは隠さない。隠すのは未クローンのものだけ
         !(prefs.hideForkArchived && p.kind === "remote" && (p.isFork || p.isArchived)) &&
+        !(prefs.hideMissing && p.missing) &&
         (!starOnly || p.starred),
     ),
   );
@@ -120,6 +121,13 @@
 
   function setHideForkArchived(v: boolean) {
     prefs.hideForkArchived = v;
+    savePrefs();
+  }
+
+  const missingCount = $derived(projects.filter((p) => p.missing).length);
+
+  function setHideMissing(v: boolean) {
+    prefs.hideMissing = v;
     savePrefs();
   }
 
@@ -241,9 +249,10 @@
   async function reveal(key: string) {
     selectedKey = key;
     if (!shown.some((p) => p.key === key)) {
-      const hidden = projects.find((p) => p.key === key)?.hidden;
+      const target = projects.find((p) => p.key === key);
       clearFilters();
-      if (hidden) visibility = "all";
+      if (target?.hidden) visibility = "all";
+      if (target?.missing && prefs.hideMissing) setHideMissing(false);
       await tick();
     }
     const trail = grouped ? trailTo(grouped, key) : null;
@@ -729,6 +738,12 @@
               onchange={(e) => setHideForkArchived(e.currentTarget.checked)}
             />
             未クローンのフォーク・アーカイブを隠す <span class="muted num">({forkArchivedCount})</span>
+          </label>
+        {/if}
+        {#if missingCount}
+          <label class="check small-text" title="Claude のセッションを使ったが、今はフォルダが無いもの (消した worktree など)">
+            <input type="checkbox" checked={prefs.hideMissing} onchange={(e) => setHideMissing(e.currentTarget.checked)} />
+            フォルダの無いものを隠す <span class="muted num">({missingCount})</span>
           </label>
         {/if}
         {#if filtering}

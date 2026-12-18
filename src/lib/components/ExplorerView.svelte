@@ -249,6 +249,7 @@ ${n.total} 件 (取り残しのあるもの ${n.leftovers} 件)`;
                 <span class="name">{p.name}</span>
                 <RemoteBadges links={p.links} showPath={false} showNone={p.kind === "local" && !p.local?.error} />
                 {#if p.kind === "folder"}<span class="host">git 以外</span>{/if}
+                {#if p.missing}<span class="host" title="セッションを使ったフォルダが今は無い (消した worktree など)">フォルダなし</span>{/if}
                 {#if p.isFork}<span class="host">フォーク</span>{/if}
                 {#if p.isArchived}<span class="host">アーカイブ</span>{/if}
                 {#if p.hidden}<span class="host">非表示</span>{/if}

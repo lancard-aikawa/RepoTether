@@ -84,6 +84,7 @@
       <span class="name">{p.name}</span>
       <RemoteBadges links={p.links} showNone={p.kind === "local" && !p.local?.error} />
       {#if p.kind === "folder"}<span class="host">git 以外</span>{/if}
+      {#if p.missing}<span class="host" title="セッションを使ったフォルダが今は無い (消した worktree など)">フォルダなし</span>{/if}
       {#if p.isFork}<span class="host" title="ほかのリポジトリをフォークしたもの">フォーク</span>{/if}
       {#if p.isArchived}<span class="host" title="リモートでアーカイブ済み (読み取り専用)">アーカイブ</span>{/if}
       {#if p.hidden}<span class="host">非表示</span>{/if}

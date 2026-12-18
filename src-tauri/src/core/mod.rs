@@ -116,17 +116,7 @@ pub fn build_local(
     }
     repos.sort_by_key(|r| r.name.to_lowercase());
 
-    // セッションの cwd を、それを含む一番深いリポジトリに割り当てる
-    let mut ids: Vec<&str> = repos.iter().map(|r| r.id.as_str()).collect();
-    ids.sort_by_key(|id| std::cmp::Reverse(id.len()));
-    for s in &mut sessions {
-        let Some(cwd) = s.cwd.as_deref() else { continue };
-        let key = util::path_key(cwd);
-        s.repo_id = ids
-            .iter()
-            .find(|id| util::is_under(&key, id))
-            .map(|id| id.to_string());
-    }
+    assign_sessions(&mut sessions, &repos);
     sessions.sort_by(|a, b| b.started_at.cmp(&a.started_at));
     // git の日時は作者のオフセット付き (+09:00 / -05:00 など) なので、文字列ではなく時刻で比べる
     commits.sort_by_cached_key(|c| std::cmp::Reverse(chrono::DateTime::parse_from_rfc3339(&c.at).ok()));
@@ -139,6 +129,23 @@ pub fn build_local(
         sessions,
         remote_repos: vec![],
         errors,
+    }
+}
+
+/// セッションの cwd を、それを含む一番深いリポジトリに割り当てる。
+/// リポジトリの外のものは、フォルダが今も在るかを調べる (同じフォルダは 1 回だけ)
+fn assign_sessions(sessions: &mut [Session], repos: &[LocalRepo]) {
+    let mut ids: Vec<&str> = repos.iter().map(|r| r.id.as_str()).collect();
+    ids.sort_by_key(|id| std::cmp::Reverse(id.len()));
+    let mut missing: HashMap<String, bool> = HashMap::new();
+    for s in sessions {
+        let Some(cwd) = s.cwd.as_deref() else { continue };
+        let key = util::path_key(cwd);
+        s.repo_id = ids
+            .iter()
+            .find(|id| util::is_under(&key, id))
+            .map(|id| id.to_string());
+        s.cwd_missing = s.repo_id.is_none() && *missing.entry(key).or_insert_with(|| !Path::new(cwd).is_dir());
     }
 }
 
@@ -387,5 +394,22 @@ mod tests {
         // 前回の結果が無ければすべて読む
         let (read, _) = split_by_scope(&paths, &Scope::Active { days: 90 }, None, &sessions, 365);
         assert_eq!(read.len(), 5);
+    }
+
+    #[test]
+    fn sessions_outside_repos_know_if_their_folder_is_gone() {
+        let root = std::env::temp_dir().join("repotether-missing-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = fake_repo(&root, "repo");
+        let plain = root.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let gone = root.join("wt-review-gone");
+        let repos = vec![LocalRepo { id: util::path_key(&repo.to_string_lossy()), ..Default::default() }];
+        let at = |p: &Path| Session { cwd: Some(p.to_string_lossy().into_owned()), ..Default::default() };
+        // リポジトリの中なら、消えたサブフォルダでも無いとはしない (行はリポジトリのもの)
+        let mut sessions = vec![at(&repo.join("deleted-sub")), at(&plain), at(&gone), at(&gone)];
+        assign_sessions(&mut sessions, &repos);
+        let got: Vec<(bool, bool)> = sessions.iter().map(|s| (s.repo_id.is_some(), s.cwd_missing)).collect();
+        assert_eq!(got, [(true, false), (false, false), (false, true), (false, true)]);
     }
 }

@@ -139,6 +139,9 @@ pub struct Session {
     /// SessionVault の verify --project に渡す
     #[serde(default)]
     pub project_dir: Option<String>,
+    /// リポジトリの外のセッションで、cwd のフォルダがもう無い (消した worktree など)。取り込みのたびに調べる
+    #[serde(default)]
+    pub cwd_missing: bool,
 }
 
 /// SessionVault の `verify --json` が返す 1 件

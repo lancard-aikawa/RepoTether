@@ -70,6 +70,7 @@
         {/each}
         {#if heavy}<span class="badge high" title="LockWatch の結果。緊急・高の脆弱性の数">脆弱性 {heavy}</span>{/if}
         {#if p.kind === "folder"}<span class="host">git 以外</span>{/if}
+        {#if p.missing}<span class="host" title="セッションを使ったフォルダが今は無い (消した worktree など)">フォルダなし</span>{/if}
         {#if p.hidden}<span class="host">非表示</span>{/if}
       </span>
     {/if}
