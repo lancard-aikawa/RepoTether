@@ -5,6 +5,7 @@
 import type {
   Commit,
   Config,
+  Inbox,
   LockwatchStatus,
   SessionFinding,
   Snapshot,
@@ -79,6 +80,7 @@ const mockConfig: Config = {
   retired: [],
   runtimes: {},
   devApproved: [],
+  inbox: { accountsOff: [], participating: false, intervalMin: 5, rules: [], promptTemplate: "", markReadOnDone: false, ignoreOnMute: false },
 };
 
 /** ブラウザ表示の確認用に、外から差し込める値 (tools/manual-shots.mjs がマニュアルの画面を撮るときに使う) */
@@ -132,6 +134,42 @@ export async function saveConfig(config: Config): Promise<Config> {
     return structuredClone(next);
   }
   return call("save_config", { config });
+}
+
+/** 新着: 前回取った GitHub の通知 (通信しない)。ブラウザ表示では空 */
+export async function inboxLoad(): Promise<Inbox> {
+  if (!inTauri) return { accounts: [] };
+  return call("inbox_load");
+}
+
+/** 新着: GitHub の通知を取り直す。force でなければ、間隔が経っていないアカウントは前回のまま */
+export async function inboxRefresh(force: boolean): Promise<Inbox> {
+  if (!inTauri) return { accounts: [] };
+  return call("inbox_refresh", { force });
+}
+
+/** 新着: GitHub の通知のスレッドに書く (read = 既読、ignore = 購読を外す)。設定で入れていなければバックエンドが断る */
+export async function inboxWrite(accountId: string, threadId: string, op: "read" | "ignore"): Promise<void> {
+  if (!inTauri) throw new Error("ブラウザ表示では GitHub に書けません");
+  return call("inbox_write", { accountId, threadId, op });
+}
+
+/** 新着の手元の状態 (済・後で・黙)。無ければ null。ブラウザ表示では localStorage */
+export async function inboxStateGet(): Promise<unknown> {
+  if (!inTauri) {
+    const raw = localStorage.getItem("repotether.inboxState");
+    return raw ? JSON.parse(raw) : null;
+  }
+  return call("inbox_state_get");
+}
+
+/** 新着の手元の状態を丸ごと書く (GitHub には書かない) */
+export async function inboxStateSet(value: unknown): Promise<void> {
+  if (!inTauri) {
+    localStorage.setItem("repotether.inboxState", JSON.stringify(value));
+    return;
+  }
+  return call("inbox_state_set", { value });
 }
 
 export async function loadSnapshot(): Promise<Snapshot | null> {
@@ -212,6 +250,12 @@ export async function repoLog(path: string, skip: number, limit: number, mineOnl
 export async function claudeOpen(path: string, terminal = ""): Promise<void> {
   if (!inTauri) throw new Error("ブラウザ表示では開けません");
   return call("claude_open", { path, terminal });
+}
+
+/** そのフォルダで claude を起動し、最初の指示を渡す (新着の「Claude」)。使える文字はバックエンドが確かめる */
+export async function claudeWithPrompt(path: string, prompt: string, terminal = ""): Promise<void> {
+  if (!inTauri) throw new Error("ブラウザ表示では開けません");
+  return call("claude_with_prompt", { path, prompt, terminal });
 }
 
 /** セッションを再開する (claude -r)。fork なら元の会話を残して別の会話として続ける */

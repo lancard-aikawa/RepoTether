@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { Project } from "$lib/derive";
   import { relative } from "$lib/format";
-  import { app, errorText, offstageMarksOf, prefs, setHidden, toast } from "$lib/store.svelte";
+  import { app, errorText, inboxCountOf, offstageMarksOf, openInboxFor, prefs, setHidden, toast } from "$lib/store.svelte";
   import { heavyOf } from "$lib/vulns";
   import ProjectActions from "./ProjectActions.svelte";
   import RemoteBadges from "./RemoteBadges.svelte";
@@ -50,6 +50,8 @@
   const heavy = $derived(heavyOf(app.vulns, p.local?.id, prefs.vulnHide));
   // Offstage の印 (git の外の手元のファイルが消えた・動いた・機密の中身が会話に出た)。0 なら出さない
   const off = $derived(offstageMarksOf(p.path));
+  /** 新着 (GitHub の通知のうち、規則で「出す」の未読) の数 */
+  const inboxN = $derived(inboxCountOf(p));
   const offTip = "Offstage の印 (git の外の手元のファイル)。行の「Offstage」で、このリポジトリに絞って開く";
 
   async function toggleHidden() {
@@ -113,13 +115,16 @@
     {#if p.kind === "remote" && p.remotes[0]?.description}
       <div class="path muted">{p.remotes[0].description}</div>
     {/if}
-    {#if p.leftovers.length || heavy || off || (showTags && p.tags.length)}
+    {#if p.leftovers.length || heavy || off || inboxN || (showTags && p.tags.length)}
       <div class="badges">
         {#each p.leftovers as l (l.kind)}
           <span class="badge {l.severity}" title={l.detail ?? ""}>{l.label}</span>
         {/each}
         {#if heavy}
           <span class="badge high" title="LockWatch の結果。緊急・高の脆弱性の数 (詳細パネルの「脆弱性」タブ)">脆弱性 {heavy}</span>
+        {/if}
+        {#if inboxN}
+          <span class="badge info" title="GitHub の通知のうち、新着に出している未読の数。行の「新着」で、このリポジトリに絞って新着タブを開く">新着 {inboxN}</span>
         {/if}
         {#if off}
           {#if off.missing}<span class="badge high" title={offTip}>消失 {off.missing}</span>{/if}
@@ -138,6 +143,9 @@
   </div>
   <div class="row-actions">
     <ProjectActions project={p} compact />
+    {#if inboxN}
+      <button class="hide-btn" onclick={() => openInboxFor(p)} title="新着タブを、このリポジトリに絞って開く">🔔 新着</button>
+    {/if}
     <button class="hide-btn" onclick={toggleHidden}>{p.hidden ? "表示に戻す" : "非表示"}</button>
   </div>
 </li>

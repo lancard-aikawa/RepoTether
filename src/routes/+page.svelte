@@ -13,10 +13,13 @@
   import { heavyOf } from "$lib/vulns";
   import { tabCount } from "$lib/tools";
   import ToolsView from "$lib/components/ToolsView.svelte";
+  import InboxView from "$lib/components/InboxView.svelte";
+  import { allItems, tabCount as inboxTabCount } from "$lib/inbox";
   import SessionTranscript from "$lib/components/SessionTranscript.svelte";
 
   const tabs: { id: Tab; label: string }[] = [
     { id: "state", label: "状態" },
+    { id: "inbox", label: "新着" },
     { id: "history", label: "履歴" },
     { id: "report", label: "日報" },
     { id: "vulns", label: "脆弱性" },
@@ -40,6 +43,9 @@
 
   // 相対時刻の表示を 1 分ごとに進める
   let now = $state(Date.now());
+
+  /** 新着タブに出す数: 規則で「出す」になった未読 (薄く・隠す・済・後で・黙は数えない) */
+  const inboxTotal = $derived(inboxTabCount(allItems(app.inbox), app.config?.inbox?.rules ?? [], app.inboxState, now));
 
   onMount(() => {
     init();
@@ -68,7 +74,8 @@
           class:on={prefs.tab === t.id}
           aria-selected={prefs.tab === t.id}
           onclick={() => selectTab(t.id)}
-          >{t.label}{#if t.id === "vulns" && heavyTotal}<span class="tab-count num" title="緊急・高の脆弱性の数">{heavyTotal}</span
+          >{t.label}{#if t.id === "inbox" && inboxTotal}<span class="tab-count num" title="新着に出している未読の通知の数 (薄く・隠す・済・後で・黙は数えない)">{inboxTotal}</span
+            >{:else if t.id === "vulns" && heavyTotal}<span class="tab-count num" title="緊急・高の脆弱性の数">{heavyTotal}</span
             >{:else if t.id === "tools" && toolsTotal}<span class="tab-count num" title="更新できる道具とサポートが終わった道具の数 (ToolKeeper)"
               >{toolsTotal}</span
             >{/if}</button
@@ -140,6 +147,8 @@
       </div>
     {:else if prefs.tab === "state"}
       <StateView {projects} {now} />
+    {:else if prefs.tab === "inbox"}
+      <InboxView {now} {projects} />
     {:else if prefs.tab === "history"}
       <HistoryView projects={visible} />
     {:else if prefs.tab === "graph"}

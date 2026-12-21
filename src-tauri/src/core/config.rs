@@ -53,6 +53,52 @@ pub struct Config {
     /// 起動を確かめた開発サーバーのコマンド (repotether.toml の [[dev]])。projectfile::approval_key の形。
     /// フォルダ・作業フォルダ・コマンドのどれかが変われば、もう一度確かめる
     pub dev_approved: Vec<String>,
+    /// 新着タブ (GitHub の通知)
+    pub inbox: InboxConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct InboxConfig {
+    /// 新着を取らないアカウント (Account.id)。既定では有効な GitHub のアカウントを全部取る
+    pub accounts_off: Vec<String>,
+    /// 関わったもの (担当・言及・依頼・自分の・返信) だけを取る。watch だけで来る通知を取らない
+    pub participating: bool,
+    /// 取りに行く間隔 (分)。GitHub の X-Poll-Interval より短くはしない
+    pub interval_min: u32,
+    /// 取捨選択の規則。上から順に見て、最初に合ったものの action を使う。どれにも合わなければ出す。
+    /// 判定は画面側 (src/lib/inbox.ts の classify)
+    pub rules: Vec<InboxRule>,
+    /// 「Claude」で最初に渡す指示の雛形。{url} {type} {reason} {repo} が入る。空なら既定 (src/lib/inbox.ts の DEFAULT_PROMPT)。
+    /// 端末のシェルを通るので、使える文字は launch::safe_prompt のとおり
+    pub prompt_template: String,
+    /// 「済」で GitHub の通知も既読にする (既定は切: 手元だけ)
+    pub mark_read_on_done: bool,
+    /// 「黙」で GitHub のスレッドの購読も外す (ignored にする。既定は切: 手元だけ)
+    pub ignore_on_mute: bool,
+}
+
+impl Default for InboxConfig {
+    fn default() -> Self {
+        InboxConfig { accounts_off: vec![], participating: false, interval_min: 5, rules: vec![], prompt_template: String::new(), mark_read_on_done: false, ignore_on_mute: false }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct InboxRule {
+    /// owner/name の glob (* だけ使える。大文字小文字は区別しない)。空なら全部
+    pub repo: String,
+    /// 通知の reason (assign / mention など)。空なら全部
+    pub reason: Vec<String>,
+    /// subject.type (Issue / PullRequest など)。空なら全部
+    pub r#type: Vec<String>,
+    /// 件名の正規表現。空なら見ない
+    pub title: String,
+    /// show / dim / hide
+    pub action: String,
+    /// 覚え書き (画面に出すだけ)
+    pub note: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -147,6 +193,7 @@ impl Default for Config {
             retired: vec![],
             runtimes: BTreeMap::new(),
             dev_approved: vec![],
+            inbox: InboxConfig::default(),
         }
     }
 }

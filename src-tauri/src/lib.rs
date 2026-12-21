@@ -25,11 +25,17 @@ struct AppState {
     lockwatch_locations: Mutex<Option<(String, core::lockwatch::Locations)>>,
     /// ToolKeeper のデータの場所。同じく Python を起動して聞くので、設定の「ToolKeeper の場所」ごとに覚えておく
     toolkeeper_data: Mutex<Option<(String, PathBuf)>>,
+    /// 新着 (GitHub の通知) を取りに行っている最中か。重ねて取りに行かない
+    inbox_refreshing: AtomicBool,
 }
 
 impl AppState {
     fn snapshot_path(&self) -> PathBuf {
         self.cache_dir.join("snapshot.json")
+    }
+
+    fn inbox_path(&self) -> PathBuf {
+        self.cache_dir.join("inbox.json")
     }
 
     /// 画面に渡す取り込み結果のリポジトリを覚える
@@ -655,6 +661,14 @@ fn claude_open(path: String, terminal: Option<String>) -> Result<(), String> {
     launch::terminal_run(&dir, terminal.as_deref().unwrap_or(""), "claude", &[])
 }
 
+/// そのフォルダで claude を起動し、最初の指示を渡す (新着の「Claude」)。
+/// 指示は画面が雛形と通知の URL から作ったもの。端末のシェルを通るので、launch::safe_prompt を通らなければ起動しない
+#[tauri::command]
+fn claude_with_prompt(path: String, prompt: String, terminal: Option<String>) -> Result<(), String> {
+    let dir = existing_dir(&path)?;
+    launch::terminal_prompt(&dir, terminal.as_deref().unwrap_or(""), "claude", &prompt)
+}
+
 /// セッションを再開する (`claude -r <ID>`)。fork なら元の会話を残して別の会話として続ける (`--fork-session`)。
 /// Claude Code はセッションを始めたフォルダごとに記録するので、cwd はそのセッションのフォルダ
 #[tauri::command]
@@ -753,6 +767,68 @@ async fn check_gh(base_url: String) -> Result<String, String> {
 #[tauri::command]
 fn open_credential_manager() -> Result<(), String> {
     launch::secret_store()
+}
+
+/// 新着: 前回取った結果 (キャッシュ)。通信しない
+#[tauri::command]
+fn inbox_load(state: State<AppState>) -> core::notify::Inbox {
+    core::notify::load(&state.inbox_path())
+}
+
+/// 新着: GitHub の通知を取り直す。force でなければ、間隔が経っていないアカウントは前回の結果のまま。
+/// 取りに行っている最中に呼ばれたら、通信せずに前回の結果を返す
+#[tauri::command]
+async fn inbox_refresh(state: State<'_, AppState>, force: bool) -> Result<core::notify::Inbox, String> {
+    let path = state.inbox_path();
+    if state.inbox_refreshing.swap(true, Ordering::SeqCst) {
+        return Ok(core::notify::load(&path));
+    }
+    let cfg = state.config.lock().unwrap().clone();
+    let inbox = core::notify::refresh(&cfg, core::notify::load(&path), force).await;
+    let saved = core::notify::save(&path, &inbox);
+    state.inbox_refreshing.store(false, Ordering::SeqCst);
+    saved?;
+    Ok(inbox)
+}
+
+/// 新着: GitHub の通知のスレッドに書く (op = "read" で既読、"ignore" で購読を外す)。
+/// 本人が「済」「黙」を押したときだけ画面が呼ぶ。設定でその書き込みを入れていなければ書かない
+#[tauri::command]
+async fn inbox_write(state: State<'_, AppState>, account_id: String, thread_id: String, op: String) -> Result<(), String> {
+    let cfg = state.config.lock().unwrap().clone();
+    let (op, allowed) = match op.as_str() {
+        "read" => (core::notify::ThreadOp::MarkRead, cfg.inbox.mark_read_on_done),
+        "ignore" => (core::notify::ThreadOp::Ignore, cfg.inbox.ignore_on_mute),
+        o => return Err(format!("未対応の操作です: {o}")),
+    };
+    if !allowed {
+        return Err("設定で GitHub への書き込みを入れていません".into());
+    }
+    let account = core::notify::target_accounts(&cfg)
+        .into_iter()
+        .find(|a| a.id == account_id)
+        .cloned()
+        .ok_or_else(|| format!("新着を取るアカウントにありません: {account_id}"))?;
+    let token = account.resolve_token()?;
+    core::notify::write_thread(&core::config::Account { token, ..account }, &thread_id, op).await
+}
+
+/// 新着の手元の状態 (済・後で・黙)。中身の形は画面 (src/lib/inbox.ts の InboxState) が決める。無ければ null
+#[tauri::command]
+fn inbox_state_get(state: State<AppState>) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(state.cache_dir.join("inbox-state.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// 新着の手元の状態を丸ごと書く。GitHub には何も書かない
+#[tauri::command]
+fn inbox_state_set(state: State<AppState>, value: serde_json::Value) -> Result<(), String> {
+    std::fs::create_dir_all(&state.cache_dir).map_err(|e| e.to_string())?;
+    let path = state.cache_dir.join("inbox-state.json");
+    // 途中で落ちても前の状態を壊さないよう、別のファイルに書いてから置き換える
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string(&value).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1000,6 +1076,7 @@ pub fn run() {
                 known_repos: Mutex::new(Default::default()),
                 lockwatch_locations: Mutex::new(None),
                 toolkeeper_data: Mutex::new(None),
+                inbox_refreshing: AtomicBool::new(false),
             });
             Ok(())
         })
@@ -1007,6 +1084,11 @@ pub fn run() {
             get_config,
             save_config,
             load_snapshot,
+            inbox_load,
+            inbox_refresh,
+            inbox_state_get,
+            inbox_write,
+            inbox_state_set,
             refresh,
             clone_repo,
             pull_repo,
@@ -1028,6 +1110,7 @@ pub fn run() {
             list_terminals,
             repo_log,
             claude_open,
+            claude_with_prompt,
             claude_resume,
             session_transcript,
             sessionvault_verify,

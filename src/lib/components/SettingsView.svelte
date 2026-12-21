@@ -6,6 +6,7 @@
   import type { Account, AccountKind, Config, ExternalTool } from "$lib/types";
   import * as api from "$lib/api";
   import { plainHttpHost } from "$lib/remotes";
+  import * as ib from "$lib/inbox";
   import {
     app,
     applyTheme,
@@ -14,6 +15,7 @@
     loadVulns,
     prefs,
     refresh,
+    refreshInbox,
     savePrefs,
     toast,
     updateConfig,
@@ -174,6 +176,10 @@
   }
 
   async function save() {
+    if (promptError) {
+      toast(`新着の「Claude への指示」: ${promptError}`);
+      return;
+    }
     if (retentionChanged && chosenDays != null && (!Number.isInteger(chosenDays) || chosenDays < 1 || chosenDays > 36500)) {
       toast("保存期間は 1〜36500 日にしてください");
       return;
@@ -188,6 +194,7 @@
       // ほかは自動更新と同じ範囲で足りる (新しく見つかったリポジトリは範囲に関係なく読む)
       const longer = draft.historyDays > old.historyDays;
       const vulnsChanged = differs("lockwatchPath", "hidden");
+      const inboxScope = JSON.stringify([draft.inbox.accountsOff, draft.inbox.participating]) !== JSON.stringify([old.inbox.accountsOff, old.inbox.participating]);
       if (changed) await updateConfig(structuredClone($state.snapshot(draft)));
       if (retentionChanged) retention = await api.setClaudeRetention(chosenDays);
       if (prefsDirty) {
@@ -202,6 +209,7 @@
       if (reread) void refresh(remote, longer ? { kind: "all" } : autoScope());
       // 読み直さないときも、LockWatch の対象 (targets.json) と結果は今の設定にそろえる
       else if (vulnsChanged) void loadVulns();
+      if (inboxScope) void refreshInbox(true);
     } catch (e) {
       toast(errorText(e));
     } finally {
@@ -216,8 +224,32 @@
     if (retention) syncChoice(retention);
   }
 
+  // ---- 新着 ----
+  const githubAccounts = $derived(draft.accounts.filter((a) => a.kind === "github"));
+  function toggleInboxAccount(id: string, on: boolean) {
+    draft.inbox.accountsOff = on ? draft.inbox.accountsOff.filter((x) => x !== id) : [...draft.inbox.accountsOff, id];
+  }
+  /** 雛形を、ありそうな通知で埋めた例 (端末に渡せるかをここで確かめる) */
+  const promptSample = $derived(
+    ib.renderPrompt(draft.inbox.promptTemplate, {
+      id: "1",
+      accountId: "",
+      reason: "review_requested",
+      subjectType: "PullRequest",
+      title: "",
+      apiUrl: null,
+      webUrl: "https://github.com/owner/repo-name/pull/123",
+      repo: "owner/repo-name",
+      repoUrl: "https://github.com/owner/repo-name",
+      updatedAt: "",
+      unread: true,
+      lastReadAt: null,
+    }),
+  );
+  const promptError = $derived(ib.promptProblem(promptSample));
+
   // ---- タブ ----
-  type SettingsTab = "roots" | "authors" | "accounts" | "claude" | "tools" | "display" | "hidden" | "errors";
+  type SettingsTab = "roots" | "authors" | "accounts" | "inbox" | "claude" | "tools" | "display" | "hidden" | "errors";
   const saved = $derived(app.config!);
   const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
   const tabs = $derived(
@@ -233,6 +265,7 @@
         },
         { id: "authors", label: "自分のコミット", dirty: !same(draft.authorEmails, saved.authorEmails) },
         { id: "accounts", label: "アカウント", dirty: !same(draft.accounts, saved.accounts) },
+        { id: "inbox", label: "新着", dirty: !same(draft.inbox, saved.inbox) },
         {
           id: "claude",
           label: "Claude のログ",
@@ -602,6 +635,64 @@
     </section>
     {/if}
 
+    {#if tab === "inbox"}
+    <section class="panel card">
+      <h2>新着 (GitHub の通知)</h2>
+      <div class="col">
+        <span class="muted">取るアカウント</span>
+        {#each githubAccounts as a (a.id)}
+          <label class="check">
+            <input type="checkbox" checked={!draft.inbox.accountsOff.includes(a.id)} disabled={!a.enabled} onchange={(e) => toggleInboxAccount(a.id, e.currentTarget.checked)} />
+            {a.label || "GitHub"}{#if !a.enabled}<span class="muted small">(アカウントを使わない設定)</span>{/if}
+          </label>
+        {:else}
+          <p class="muted">GitHub のアカウントがありません。「アカウント」のタブで足します。</p>
+        {/each}
+      </div>
+      <label class="check">
+        <input type="checkbox" bind:checked={draft.inbox.participating} />
+        関わったものだけ取る (担当・言及・依頼・自分の・返信。watch しているだけのリポジトリの通知を取らない)
+      </label>
+      <label class="field">
+        <span class="muted">取る間隔</span>
+        <select bind:value={draft.inbox.intervalMin}>
+          {#each [5, 15, 30, 60] as m (m)}<option value={m}>{m} 分ごと</option>{/each}
+          <option value={0}>しない (「更新」を押したときだけ)</option>
+        </select>
+      </label>
+    </section>
+
+    <section class="panel card">
+      <h2>GitHub への書き込み</h2>
+      <p class="note">
+        既定では、済・黙は手元 (この PC) だけに残し、GitHub には何も書きません。入れると、押してから「元に戻す」が消えるまで
+        (8 秒) 待って GitHub に書きます。その間に「元に戻す」を押せば書きません。
+      </p>
+      <label class="check">
+        <input type="checkbox" bind:checked={draft.inbox.markReadOnDone} />
+        「済」で GitHub の通知も既読にする
+      </label>
+      <p class="note">GitHub の既読は未読に戻せません。GitHub の画面やメールの通知からも消えます。</p>
+      <label class="check">
+        <input type="checkbox" bind:checked={draft.inbox.ignoreOnMute} />
+        「黙」で GitHub のスレッドの購読も外す
+      </label>
+      <p class="note">そのスレッドに新しい動きがあっても、GitHub からの通知 (メールを含む) が来なくなります。GitHub の画面で購読し直せます。</p>
+    </section>
+
+    <section class="panel card">
+      <h2>Claude への指示</h2>
+      <p class="note">
+        新着の「Claude」で、claude を起動するときに最初に渡す文。<code>{"{url}"}</code> <code>{"{type}"}</code> <code>{"{reason}"}</code>
+        <code>{"{repo}"}</code> が通知の中身に置き換わります。空なら既定の文。端末のシェルを通るので、使える文字は文字・数字 (日本語を含む)・空白と
+        <code>. , : / - # _ ?</code>・日本語の句読点とかぎ括弧だけです。
+      </p>
+      <textarea rows="3" bind:value={draft.inbox.promptTemplate} placeholder={ib.DEFAULT_PROMPT}></textarea>
+      <p class="note">例: {promptSample}</p>
+      {#if promptError}<p class="err">{promptError}</p>{/if}
+    </section>
+    {/if}
+
     {#if tab === "display"}
     <section class="panel card">
       <h2>表示と自動更新 <span class="muted small">(この PC だけ)</span></h2>
@@ -874,6 +965,18 @@
     font-size: 12px;
     color: var(--ink-2);
     margin: 0;
+  }
+
+  .err {
+    font-size: 12px;
+    color: var(--st-high);
+    margin: 0;
+  }
+
+  textarea {
+    width: 100%;
+    box-sizing: border-box;
+    resize: vertical;
   }
 
   .note.plain-http {

@@ -1,8 +1,9 @@
 // アプリ全体の状態。設定・取り込み結果・更新中の表示。
 
 import * as api from "./api";
-import type { Assessed, Config, Link, LockwatchStatus, Session, Snapshot, ToolsReport, VulnReport } from "./types";
+import type { Assessed, Config, Inbox, InboxItem, Link, LockwatchStatus, Session, Snapshot, ToolsReport, VulnReport } from "./types";
 import * as tags_ from "./tags";
+import * as inboxLib from "./inbox";
 
 export const app = $state({
   config: null as Config | null,
@@ -37,6 +38,14 @@ export const app = $state({
   assessed: {} as Record<string, Assessed>,
   /** 最後に失敗したときの理由 (LocalRepo.id ごと) */
   assessError: {} as Record<string, string>,
+  /** 新着 (GitHub の通知)。まだ読んでいなければ null */
+  inbox: null as Inbox | null,
+  /** 新着を取りに行っている最中 */
+  inboxBusy: false,
+  /** 新着の手元の状態 (済・後で・黙) */
+  inboxState: inboxLib.emptyState() as inboxLib.InboxState,
+  /** 新着タブを開いたときに絞り込むリポジトリ (owner/name)。状態タブの「新着」から。新着タブが受け取ったら null に戻す */
+  inboxFocusRepo: null as string | null,
 });
 
 /** 画面の好み (その端末だけ)。失われても困らないものだけ置く */
@@ -75,7 +84,7 @@ export const prefs = $state({
   /** 一覧の密度: 標準 / コンパクト (行を詰め、Claude の一行要約を省く) */
   density: "normal" as "normal" | "compact",
   /** 設定で最後に開いたタブ */
-  settingsTab: "roots" as "roots" | "authors" | "accounts" | "claude" | "tools" | "display" | "hidden" | "errors",
+  settingsTab: "roots" as "roots" | "authors" | "accounts" | "inbox" | "claude" | "tools" | "display" | "hidden" | "errors",
   /** 脆弱性で隠すもの (深刻度 low など、知らせの種類 unmaintained など)。一覧の印にも効く */
   vulnHide: [] as string[],
 });
@@ -99,7 +108,7 @@ export function applyTheme() {
   });
 }
 
-export type Tab = "state" | "history" | "report" | "vulns" | "tools" | "graph" | "settings";
+export type Tab = "state" | "inbox" | "history" | "report" | "vulns" | "tools" | "graph" | "settings";
 
 /** 状態タブでそのプロジェクトの詳細パネルを開く (脆弱性タブなどから) */
 export function openProject(key: string, detailTab?: DetailTab) {
@@ -203,6 +212,10 @@ export function hasRemoteAccounts(): boolean {
  */
 export function startAutoRefresh(): () => void {
   const check = () => {
+    // 新着は手元の読み直しと別に取る (読み直しの最中でも待たない)
+    if (!document.hidden && !app.inboxBusy && inboxLib.hasInboxAccounts(app.config)) {
+      if (inboxLib.inboxDue(app.inbox, app.config?.inbox?.intervalMin ?? 5, Date.now())) void refreshInbox(false);
+    }
     if (app.busy || app.pulling || document.hidden || !app.snapshot) return;
     const now = Date.now();
     const due = (min: number, at: string | null | undefined) =>
@@ -230,10 +243,139 @@ export async function init() {
   } catch (e) {
     app.error = errorText(e);
   }
+  // 新着: 前回の結果をすぐ出し、間隔が過ぎていれば裏で取り直す。手元の読み直しは待たせない
+  void startInbox();
   // 初回 (キャッシュなし) はリモートも取る。前回の結果が無ければ、範囲を絞ってもすべて読む
   await refresh(app.snapshot == null, autoScope());
   // Offstage: 前回の印をすぐ出し、裏で取り込ませて (窓は出ない) 終わったら出し直す。画面の更新は待たせない
   void startOffstage();
+}
+
+// ---- 新着 (GitHub の通知) ----
+
+async function startInbox() {
+  try {
+    app.inboxState = inboxLib.normalizeState(await api.inboxStateGet());
+    app.inbox = await api.inboxLoad();
+  } catch (e) {
+    console.warn("inbox", errorText(e));
+  }
+  if (inboxLib.hasInboxAccounts(app.config)) await refreshInbox(false);
+}
+
+/** 手元の状態を変えて書く。書けなければ知らせる (画面の状態は変えたまま) */
+async function writeInboxState(next: inboxLib.InboxState) {
+  app.inboxState = next;
+  try {
+    await api.inboxStateSet($state.snapshot(next));
+  } catch (e) {
+    toast(`新着の状態を保存できません: ${errorText(e)}`);
+  }
+}
+
+/** 取り直しがすべて成功したときだけ、要らなくなった状態を捨てる (失敗中は一覧が古いので捨てない) */
+async function pruneInboxState() {
+  const inbox = app.inbox;
+  if (!inbox || !inbox.accounts.length || inbox.accounts.some((a) => a.error)) return;
+  const before = $state.snapshot(app.inboxState);
+  const after = inboxLib.pruneState(before, inboxLib.allItems(inbox), Date.now());
+  if (inboxLib.stateChanged(before, after)) await writeInboxState(after);
+}
+
+export type InboxOp = { kind: "done" } | { kind: "snooze"; until: Date } | { kind: "mute" } | { kind: "restore" };
+
+/** 1 件ずつの操作 (済・後で・黙・戻す)。GitHub には書かない。トーストの「元に戻す」で直前に戻せる */
+/** 状態タブの行に出す新着の数の元 (リポジトリのキー → 数)。通知・規則・手元の状態が変わったときだけ数え直す */
+let showCounts: { inbox: unknown; rules: unknown; state: unknown; map: Map<string, number> } | null = null;
+
+/** そのプロジェクトの新着 (規則で「出す」の未読) の数 */
+export function inboxCountOf(p: inboxLib.ProjectLike): number {
+  const inbox = app.inbox;
+  const rules = app.config?.inbox?.rules ?? [];
+  const state = app.inboxState;
+  if (!inbox) return 0;
+  if (!showCounts || showCounts.inbox !== inbox || showCounts.rules !== rules || showCounts.state !== state) {
+    const cl = inboxLib.classify(inboxLib.allItems(inbox), rules, state, Date.now());
+    showCounts = { inbox, rules, state, map: inboxLib.showCountByRepoKey(cl) };
+  }
+  return inboxLib.projectKeys(p).reduce((n, k) => n + (showCounts!.map.get(k) ?? 0), 0);
+}
+
+/** 新着タブを、そのプロジェクトのリポジトリで絞って開く */
+export function openInboxFor(p: inboxLib.ProjectLike) {
+  const keys = inboxLib.projectKeys(p);
+  const it = inboxLib.allItems(app.inbox).find((x) => keys.includes(inboxLib.repoKeyOf(x)));
+  app.inboxFocusRepo = it?.repo ?? null;
+  prefs.tab = "inbox";
+  savePrefs();
+}
+
+export async function inboxAct(it: InboxItem, op: InboxOp) {
+  const prev = $state.snapshot(app.inboxState) as inboxLib.InboxState;
+  const next = structuredClone(prev);
+  const at = new Date().toISOString();
+  delete next.done[it.id];
+  delete next.snoozed[it.id];
+  delete next.muted[it.id];
+  let msg = "";
+  if (op.kind === "done") {
+    next.done[it.id] = { updatedAt: it.updatedAt, at };
+    msg = "済にしました";
+  } else if (op.kind === "snooze") {
+    next.snoozed[it.id] = { until: op.until.toISOString(), at };
+    msg = `${op.until.toLocaleString([], { month: "numeric", day: "numeric", weekday: "short", hour: "2-digit", minute: "2-digit" })} まで後にしました`;
+  } else if (op.kind === "mute") {
+    next.muted[it.id] = { at, seen: at, title: it.title, repo: it.repo };
+    msg = "このスレッドを黙らせました";
+  } else {
+    msg = "新着に戻しました";
+  }
+  // GitHub へ書く (設定で入れているときだけ)。GitHub の既読は未読に戻せないので、すぐには書かず、
+  // トーストの「元に戻す」が消えるまで待つ。その間に戻されたら書かない。待つ間にアプリを閉じたら書かない (手元は済のまま)
+  const cfg = app.config?.inbox;
+  const ghOp = op.kind === "done" && cfg?.markReadOnDone ? "read" : op.kind === "mute" && cfg?.ignoreOnMute ? "ignore" : null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (ghOp) {
+    msg += ghOp === "read" ? "。少し後に GitHub でも既読にします" : "。少し後に GitHub の購読も外します";
+    timer = setTimeout(() => void writeGitHub(it, ghOp), INBOX_UNDO_MS);
+  }
+  await writeInboxState(next);
+  toast(msg, {
+    label: "元に戻す",
+    run: () => {
+      clearTimeout(timer);
+      void writeInboxState(prev);
+    },
+  });
+}
+
+/** 「元に戻す」が出ている時間 (toast の、操作の付いたものの表示時間と同じ) */
+const INBOX_UNDO_MS = 8000;
+
+async function writeGitHub(it: InboxItem, op: "read" | "ignore") {
+  try {
+    await api.inboxWrite(it.accountId, it.id, op);
+  } catch (e) {
+    toast(`GitHub に書けませんでした (手元はそのままです): ${errorText(e)}`);
+  }
+}
+
+/**
+ * 新着を取り直す。force は本人が押した「更新」: 間隔を待たず、ETag も付けずに全部を取り直す。
+ * アカウントごとの失敗は app.inbox の error に入る (ここでは投げない)
+ */
+export async function refreshInbox(force: boolean) {
+  if (app.inboxBusy) return;
+  app.inboxBusy = true;
+  try {
+    app.inbox = await api.inboxRefresh(force);
+    await pruneInboxState();
+  } catch (e) {
+    if (force) toast(errorText(e));
+    else console.warn("inbox", errorText(e));
+  } finally {
+    app.inboxBusy = false;
+  }
 }
 
 // ---- Offstage (git の外の手元のファイル) ----

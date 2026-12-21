@@ -70,6 +70,40 @@ fn safe_args(args: &[&str]) -> Result<String, String> {
     Ok(args.join(" "))
 }
 
+/// Claude に最初に渡す指示として、端末のシェル (cmd / PowerShell / bash / zsh) を通してよい文か。
+/// 二重引用符で囲んでそのまま渡すので、どのシェルでも特別な意味を持たない文字だけを通す:
+/// 文字・数字 (日本語を含む)・半角の空白・`. , : / - # _ ?`・日本語の句読点とかぎ括弧。
+/// 引用符・`% ! ^ & | < > ; $ \` \\` などは通さない。全角の英数記号 (U+FF00〜) も通さない
+/// (ANSI の API を使うプログラムに渡ると、似た半角の記号に置き換わることがある: WorstFit)
+pub fn safe_prompt(p: &str) -> Result<(), String> {
+    if p.trim().is_empty() {
+        return Err("指示が空です".into());
+    }
+    if p.chars().count() > 1000 {
+        return Err("指示が長すぎます (1000 文字まで)".into());
+    }
+    let ok = |c: char| {
+        if ('\u{FF00}'..='\u{FFEF}').contains(&c) {
+            return false;
+        }
+        c.is_ascii_alphanumeric()
+            || (!c.is_ascii() && c.is_alphanumeric())
+            || " .,:/-#_?".contains(c)
+            || "、。「」『』・".contains(c)
+    };
+    match p.chars().find(|&c| !ok(c)) {
+        Some(c) => Err(format!("指示に使えない文字があります: {c:?} (文字・数字・空白と . , : / - # _ ? だけ)")),
+        None => Ok(()),
+    }
+}
+
+/// `program "prompt"` の 1 行。program は英数字とハイフンだけ、prompt は safe_prompt を通ったものだけ
+fn prompt_line(program: &str, prompt: &str) -> Result<String, String> {
+    safe_args(&[program])?;
+    safe_prompt(prompt)?;
+    Ok(format!("{program} \"{prompt}\""))
+}
+
 /// 設定の外部ツールを、フォルダを渡して起動する。シェルは通さず、引数は 1 つずつそのまま渡す
 pub fn external(command: &str, args: &str, dir: &Path) -> Result<(), String> {
     let command = command.trim();
@@ -285,6 +319,65 @@ mod windows {
         }
     }
 
+    /// 選んだ端末で dir を開き、`program "prompt"` を動かす (終わっても窓は残す)。
+    /// prompt は safe_prompt を通った文だけ (二重引用符で囲んで渡す)
+    pub fn terminal_prompt(dir: &Path, kind: &str, program: &str, prompt: &str) -> Result<(), String> {
+        run_quoted(dir, kind, &prompt_line(program, prompt)?, true)
+    }
+
+    /// 二重引用符を含む 1 行を、端末ごとに引用符が崩れない渡し方で動かす。keep が偽なら終わったら窓を閉じる (確かめ用)。
+    /// line は prompt_line で作ったもの (またはテストで決めた固定の行) だけ
+    pub(super) fn run_quoted(dir: &Path, kind: &str, line: &str, keep: bool) -> Result<(), String> {
+        if line.contains(['\n', '\r', '\0', ';']) {
+            return Err("端末に渡せない行です".into());
+        }
+        // cmd は /K (/C) の後ろを引数として解釈せず、そのまま 1 行として読む。Command::arg で渡すと、
+        // 行の中の " が \" に直されて、そのまま claude に届いてしまう (cmd は \" を引用符の逃がしと読まない)。
+        // なので raw_arg で、組み立てた行をそのまま渡す
+        let cmd_rest = format!("{} {}", if keep { "/K" } else { "/C" }, cmd_line(line));
+        let cmd_console = || {
+            spawn(Command::new("cmd.exe").raw_arg(&cmd_rest).current_dir(dir).creation_flags(CREATE_NEW_CONSOLE))
+        };
+        match kind {
+            "" | "wt" if !wt_can_take(dir) => cmd_console(),
+            "" | "wt" => {
+                let mut wt = Command::new("wt.exe");
+                wt.arg("-d").arg(dir).raw_arg(format!("cmd {cmd_rest}"));
+                if clean_env(&mut wt).spawn().is_ok() {
+                    return Ok(());
+                }
+                if kind == "wt" {
+                    return Err("Windows Terminal を起動できません".into());
+                }
+                cmd_console()
+            }
+            "cmd" | "wsl" => cmd_console(),
+            "pwsh" | "powershell" => {
+                let exe = if kind == "pwsh" { "pwsh.exe" } else { "powershell.exe" };
+                let mut args = vec!["-Command", line];
+                if keep {
+                    args.insert(0, "-NoExit");
+                }
+                console(exe, &args, dir)
+            }
+            "gitbash" => {
+                let bash = git_bash()
+                    .and_then(|g| g.parent().map(|p| p.join("bin").join("bash.exe")))
+                    .filter(|b| b.is_file())
+                    .ok_or("Git Bash が見つかりません")?;
+                let script = if keep { format!("{line}; exec bash -i") } else { line.to_string() };
+                spawn(
+                    Command::new(bash)
+                        .args(["--login", "-c", &script])
+                        .current_dir(dir)
+                        .env("CHERE_INVOKING", "1")
+                        .creation_flags(CREATE_NEW_CONSOLE),
+                )
+            }
+            k => Err(format!("未対応の端末です: {k}")),
+        }
+    }
+
     pub fn folder(dir: &Path) -> Result<(), String> {
         spawn(Command::new("explorer.exe").arg(dir))
     }
@@ -376,6 +469,11 @@ mod macos {
         Ok(())
     }
 
+    /// zsh には二重引用符で囲んで渡す (safe_prompt が $ ` \ ! を通さない)
+    pub fn terminal_prompt(dir: &Path, kind: &str, program: &str, prompt: &str) -> Result<(), String> {
+        terminal_line(dir, kind, &prompt_line(program, prompt)?)
+    }
+
     pub fn folder(dir: &Path) -> Result<(), String> {
         spawn(Command::new("open").arg(dir))
     }
@@ -406,6 +504,10 @@ mod other {
     }
 
     pub fn terminal_line(_dir: &Path, _kind: &str, _line: &str) -> Result<(), String> {
+        Err("この OS では端末を開けません".into())
+    }
+
+    pub fn terminal_prompt(_dir: &Path, _kind: &str, _program: &str, _prompt: &str) -> Result<(), String> {
         Err("この OS では端末を開けません".into())
     }
 
@@ -537,5 +639,89 @@ mod safe_args_tests {
         assert!(safe_args(&["claude", "&", "calc"]).is_err());
         assert!(safe_args(&["claude", "a;b"]).is_err());
         assert!(safe_args(&["claude", ""]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod safe_prompt_tests {
+    use super::*;
+
+    pub(super) const SAMPLE: &str =
+        "https://github.com/o/r-x.y_z/issues/12 を gh で読んで、内容と、このリポジトリで何をすればよいかをまとめて。変更を始める前に方針を確かめさせて。 a,b c#d e?f 「g」";
+
+    #[test]
+    fn plain_text_and_urls_pass() {
+        assert!(safe_prompt(SAMPLE).is_ok());
+        assert_eq!(prompt_line("claude", "a b").unwrap(), r#"claude "a b""#);
+    }
+
+    #[test]
+    fn shell_characters_do_not_pass() {
+        for bad in ["a\"b", "a'b", "100%", "a!b", "a^b", "a&b", "a|b", "a<b", "a>b", "a;b", "$HOME", "a`b", r"a\b", "a(b)", "a\nb", "a\tb", "a=b", "a*b"] {
+            assert!(safe_prompt(bad).is_err(), "{bad:?} を通した");
+        }
+        // 全角の記号は、ANSI のプログラムで半角の記号に化けることがあるので通さない
+        for bad in ["＂", "％", "＆", "Ａ"] {
+            assert!(safe_prompt(bad).is_err(), "{bad:?} を通した");
+        }
+        assert!(safe_prompt("  ").is_err());
+        assert!(safe_prompt(&"a".repeat(1001)).is_err());
+        assert!(prompt_line("claude.exe", "a").is_err());
+    }
+}
+
+/// 実際に端末を開いて、引数が 1 つのまま崩れずに届くかを確かめる (窓が一瞬開いて閉じる)。
+/// python が要る。`cargo test --lib real_terminals -- --ignored --nocapture`
+#[cfg(all(test, windows))]
+mod real_terminal_tests {
+    use super::safe_prompt_tests::SAMPLE;
+    use super::windows::run_quoted;
+
+    #[test]
+    #[ignore]
+    fn real_terminals_get_the_prompt_as_one_argument() {
+        let dir = std::env::temp_dir().join("repotether-prompt-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fwd = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/");
+        let script = dir.join("argv.py");
+        std::fs::write(
+            &script,
+            "import json, sys\nopen(sys.argv[1], 'w', encoding='utf-8').write(json.dumps(sys.argv[2:], ensure_ascii=False))\n",
+        )
+        .unwrap();
+        let kinds = ["wt", "cmd", "pwsh", "powershell", "gitbash"];
+        for k in kinds {
+            let out = dir.join(format!("out-{k}.json"));
+            let line = format!("python {} {} \"{SAMPLE}\"", fwd(&script), fwd(&out));
+            if let Err(e) = run_quoted(&dir, k, &line, false) {
+                println!("{k}: 起動できない ({e})");
+            }
+        }
+        let mut failed = vec![];
+        for k in kinds {
+            let out = dir.join(format!("out-{k}.json"));
+            let mut got = None;
+            for _ in 0..60 {
+                if let Ok(t) = std::fs::read_to_string(&out) {
+                    got = Some(t);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            let want = serde_json::to_string(&[SAMPLE]).unwrap();
+            match got {
+                Some(t) if serde_json::from_str::<Vec<String>>(&t).ok() == Some(vec![SAMPLE.to_string()]) => println!("{k}: ok"),
+                Some(t) => {
+                    println!("{k}: 崩れた {t} (期待 {want})");
+                    failed.push(k);
+                }
+                None => {
+                    println!("{k}: 結果が無い");
+                    failed.push(k);
+                }
+            }
+        }
+        assert!(failed.is_empty(), "崩れた端末: {failed:?}");
     }
 }

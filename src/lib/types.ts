@@ -164,6 +164,77 @@ export interface Config {
   runtimes: Record<string, Record<string, string>>;
   /** 起動を確かめた開発サーバーのコマンド (repotether.toml の [[dev]])。キーは Rust の projectfile::approval_key */
   devApproved: string[];
+  /** 新着タブ (GitHub の通知) */
+  inbox: InboxConfig;
+}
+
+export interface InboxConfig {
+  /** 新着を取らないアカウント (Account.id)。既定では有効な GitHub のアカウントを全部取る */
+  accountsOff: string[];
+  /** 関わったものだけを取る (watch だけで来る通知を取らない) */
+  participating: boolean;
+  /** 取りに行く間隔 (分)。GitHub の X-Poll-Interval より短くはしない */
+  intervalMin: number;
+  /** 取捨選択の規則。上から順に見て、最初に合ったものを使う。どれにも合わなければ出す */
+  rules: InboxRule[];
+  /** 「Claude」で最初に渡す指示の雛形。{url} {type} {reason} {repo} が入る。空なら既定 (inbox.ts の DEFAULT_PROMPT) */
+  promptTemplate: string;
+  /** 「済」で GitHub の通知も既読にする (既定は切) */
+  markReadOnDone: boolean;
+  /** 「黙」で GitHub のスレッドの購読も外す (既定は切) */
+  ignoreOnMute: boolean;
+}
+
+export type InboxAction = "show" | "dim" | "hide";
+
+export interface InboxRule {
+  /** owner/name の glob (* だけ。大文字小文字は区別しない)。空なら全部 */
+  repo: string;
+  /** 通知の reason。空なら全部 */
+  reason: string[];
+  /** subject.type。空なら全部 */
+  type: string[];
+  /** 件名の正規表現。空なら見ない */
+  title: string;
+  action: InboxAction;
+  /** 覚え書き */
+  note: string;
+}
+
+/** GitHub の通知 1 件 (Rust の core::notify::Notification) */
+export interface InboxItem {
+  /** スレッド ID。手元の状態 (済・後で・黙) の鍵 */
+  id: string;
+  accountId: string;
+  /** assign / mention / review_requested / author / comment / ci_activity / subscribed など */
+  reason: string;
+  /** Issue / PullRequest / Release / CheckSuite / Discussion / Commit など */
+  subjectType: string;
+  title: string;
+  apiUrl: string | null;
+  webUrl: string;
+  /** owner/name */
+  repo: string;
+  repoUrl: string;
+  updatedAt: string;
+  unread: boolean;
+  lastReadAt: string | null;
+}
+
+export interface AccountInbox {
+  accountId: string;
+  label: string;
+  fetchedAt: string | null;
+  etag: string | null;
+  pollInterval: number | null;
+  participating: boolean;
+  items: InboxItem[];
+  /** 最後の取得の失敗。失敗しても items は前回のまま */
+  error: string | null;
+}
+
+export interface Inbox {
+  accounts: AccountInbox[];
 }
 
 export interface Link {
