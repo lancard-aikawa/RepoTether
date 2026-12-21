@@ -52,6 +52,8 @@ export const app = $state({
 export const prefs = $state({
   tab: "state" as Tab,
   includeAutomated: false,
+  /** 履歴タブの範囲 ("" / "tag:<タグ>" / "folder:<小文字のパス>" / "project:<key>")。src/lib/scope.ts */
+  historyScope: "",
   /** 状態タブの分類: なし / フォルダ / タグ */
   stateGroup: "none" as StateGroup,
   /** 状態タブの見せ方: 一覧 / エクスプローラ (左に木、右に表) / セル (大きいアイコンを並べる) */

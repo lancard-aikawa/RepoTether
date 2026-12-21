@@ -2,12 +2,12 @@
   import type { HistoryItem, Project } from "$lib/derive";
   import { historyItems } from "$lib/derive";
   import { addDays, dayKey, formatDayLong, formatTime, searchKey, startOfDay } from "$lib/format";
-  import { openTranscript, prefs, resumeSession, savePrefs } from "$lib/store.svelte";
+  import { allTags, openTranscript, prefs, resumeSession, savePrefs } from "$lib/store.svelte";
+  import { folderOptions, inScope, tagOptions, validScope } from "$lib/scope";
 
   let { projects }: { projects: Project[] } = $props();
 
   let range = $state(14);
-  let projectKey = $state("");
   let query = $state("");
   let mineOnly = $state(true);
   let showCommits = $state(true);
@@ -25,11 +25,23 @@
     projects.filter((p) => p.commits.length || p.sessions.length).sort((a, b) => a.name.localeCompare(b.name, "ja")),
   );
 
+  // 範囲の候補: タグ (下の階層も含む)・フォルダ (下のフォルダも含む)・プロジェクト
+  const tagOpts = $derived(tagOptions(pickable, allTags()));
+  const folderOpts = $derived(folderOptions(pickable));
+  const projectOpts = $derived(pickable.map((p) => ({ value: `project:${p.key}`, label: p.name, count: 1 })));
+  // タグの名前を変えた・フォルダを消したなどで候補から消えた範囲は「すべて」として扱う
+  const scope = $derived(validScope(prefs.historyScope, [...tagOpts, ...folderOpts, ...projectOpts]));
+
+  function setScope(v: string) {
+    prefs.historyScope = v;
+    savePrefs();
+  }
+
   const items = $derived.by(() => {
     const to = addDays(startOfDay(Date.now()), 1);
     const from = addDays(to, -range);
-    const scope = projectKey ? projects.filter((p) => p.key === projectKey) : projects;
-    let xs = historyItems(scope, {
+    const inRange = projects.filter((p) => inScope(p, scope));
+    let xs = historyItems(inRange, {
       from,
       to,
       mineOnly,
@@ -74,11 +86,32 @@
         <button class:on={range === r.days} onclick={() => (range = r.days)}>{r.label}</button>
       {/each}
     </div>
-    <select bind:value={projectKey} aria-label="プロジェクト">
-      <option value="">すべてのプロジェクト</option>
-      {#each pickable as p (p.key)}
-        <option value={p.key}>{p.name}</option>
-      {/each}
+    <select
+      value={scope}
+      onchange={(e) => setScope(e.currentTarget.value)}
+      aria-label="範囲"
+      title="タグは下の階層も、フォルダは下のフォルダも含む"
+    >
+      <option value="">すべて</option>
+      {#if tagOpts.length}
+        <optgroup label="タグ">
+          {#each tagOpts as o (o.value)}
+            <option value={o.value}>{o.label} ({o.count})</option>
+          {/each}
+        </optgroup>
+      {/if}
+      {#if folderOpts.length}
+        <optgroup label="フォルダ">
+          {#each folderOpts as o (o.value)}
+            <option value={o.value}>{o.label} ({o.count})</option>
+          {/each}
+        </optgroup>
+      {/if}
+      <optgroup label="プロジェクト">
+        {#each projectOpts as o (o.value)}
+          <option value={o.value}>{o.label}</option>
+        {/each}
+      </optgroup>
     </select>
     <input type="search" placeholder="コミット・プロンプトを検索" bind:value={query} />
     <label class="check"><input type="checkbox" bind:checked={showCommits} /> コミット</label>
@@ -247,12 +280,6 @@
     font-size: 11.5px;
     padding: 0 8px;
     margin-left: 6px;
-    visibility: hidden;
-  }
-
-  li:hover .resume,
-  li:focus-within .resume {
-    visibility: visible;
   }
 
   .sub {
