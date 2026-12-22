@@ -7,7 +7,7 @@
 
 import type { Commit, Config, LocalRepo, RemoteRepo, Session, Snapshot } from "./types";
 import { dayKey, toMs } from "./format";
-import { linkOfRemote, linksOfLocal, type RemoteLink } from "./remotes";
+import { behindBadge, linkOfRemote, linksOfLocal, type RemoteLink } from "./remotes";
 
 export type ProjectKind = "local" | "remote" | "folder";
 export type Severity = "high" | "mid" | "low" | "info";
@@ -311,7 +311,8 @@ export function leftoversOf(p: Project): Leftover[] {
       detail: gone.map((b) => b.name).join(", "),
     });
   if (r.stashes > 0) out.push({ kind: "stash", label: `stash ${r.stashes}`, severity: "low" });
-  if (r.behind > 0) out.push({ kind: "behind", label: `取り込み待ち ${r.behind}`, severity: "info" });
+  const behind = behindBadge(r);
+  if (behind) out.push({ kind: "behind", label: behind.label, severity: "info", detail: behind.detail });
   if (r.branch == null && r.head) out.push({ kind: "detached", label: "detached HEAD", severity: "low" });
   return out;
 }

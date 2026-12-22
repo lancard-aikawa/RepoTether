@@ -137,3 +137,16 @@ export function linkOfRemote(r: RemoteRepo, cfg: Config | null): RemoteLink {
     webUrl: r.htmlUrl ?? `https://${r.key}`,
   };
 }
+
+/**
+ * 「取り込み待ち」の札。behind は最後の fetch の時点の数。remoteNew は GitHub の既定ブランチの先頭が手元に無い
+ * (fetch していない新しいコミットがある。数は分からないので、behind に「+」を付けるか数なしで出す)。どちらも無ければ null
+ */
+export function behindBadge(r: Pick<LocalRepo, "behind" | "remoteNew">): { label: string; detail?: string } | null {
+  const n = r.remoteNew;
+  if (!n) return r.behind > 0 ? { label: `取り込み待ち ${r.behind}` } : null;
+  const detail =
+    `リモートの ${n.branch} に、まだ fetch していないコミットがある (先頭 ${n.head.slice(0, 7)}` +
+    `${n.at ? `、${n.at.slice(0, 10)}` : ""})。fetch か pull で取り込める`;
+  return { label: r.behind > 0 ? `取り込み待ち ${r.behind}+` : "取り込み待ち", detail };
+}

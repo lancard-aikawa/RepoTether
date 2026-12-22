@@ -40,6 +40,7 @@ async fn main() {
         snap.errors.extend(errors);
         snap.remote_fetched_at = Some(chrono::Local::now().to_rfc3339());
     }
+    core::mark_remote_new(&mut snap);
     eprintln!(
         "repos={} commits={} sessions={} remote={} errors={}",
         snap.repos.len(),

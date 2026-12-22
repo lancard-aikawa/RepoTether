@@ -33,6 +33,14 @@ export interface LocalRepo {
   error: string | null;
   /** 置いてあるファイルから見当を付けた言語 (GitHub の表記)。主なものが先。null は未調査 */
   languages?: string[] | null;
+  /** GitHub の既定ブランチの先頭のコミットが手元に無い (まだ fetch していない新しいコミットがある)。リモートを更新したときに決まる */
+  remoteNew?: RemoteNew | null;
+}
+
+export interface RemoteNew {
+  branch: string;
+  head: string;
+  at: string | null;
 }
 
 export interface Remote {
@@ -121,6 +129,9 @@ export interface RemoteRepo {
   defaultBranch: string | null;
   updatedAt: string | null;
   pushedAt: string | null;
+  /** 既定ブランチの先頭のコミットの SHA と時刻 (GitHub でトークンがあるときだけ) */
+  defaultHead?: string | null;
+  defaultHeadAt?: string | null;
   /** リモートが判定した主な言語 (Gogs は返さない) */
   language?: string | null;
 }

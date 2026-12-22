@@ -61,6 +61,22 @@ pub struct LocalRepo {
     /// None はまだ調べていない (前の版のキャッシュから引き継いだもの)
     #[serde(default)]
     pub languages: Option<Vec<String>>,
+    /// リモート (GitHub) の既定ブランチの先頭のコミットが手元に無い = fetch していない新しいコミットがある。
+    /// リモート一覧の default_head と照らして、更新のたびに決め直す (core::mark_remote_new)
+    #[serde(default)]
+    pub remote_new: Option<RemoteNew>,
+}
+
+/// リモートの既定ブランチにある、手元にまだ無い先頭のコミット
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteNew {
+    /// 既定ブランチの名前 (main など)
+    pub branch: String,
+    /// 先頭のコミットの SHA
+    pub head: String,
+    /// 先頭のコミットの時刻
+    pub at: Option<String>,
 }
 
 /// 更新でどのリポジトリを git から読み直すか。読み直さないものは前回の結果を引き継ぐ
@@ -194,6 +210,11 @@ pub struct RemoteRepo {
     pub default_branch: Option<String>,
     pub updated_at: Option<String>,
     pub pushed_at: Option<String>,
+    /// 既定ブランチの先頭のコミットの SHA と時刻 (GitHub でトークンがあるときだけ。GraphQL でまとめて取る)
+    #[serde(default)]
+    pub default_head: Option<String>,
+    #[serde(default)]
+    pub default_head_at: Option<String>,
     /// リモートが判定した主な言語 (GitHub / Gitea。Gogs は返さない)
     #[serde(default)]
     pub language: Option<String>,

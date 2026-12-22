@@ -905,7 +905,7 @@
           取り込み (pull)
           <button
             class="small-btn"
-            class:primary={r.behind > 0 && !pullBlocked}
+            class:primary={(r.behind > 0 || !!r.remoteNew) && !pullBlocked}
             onclick={() => pullRepo(r.path, project.name)}
             disabled={!!pullBlocked || !!app.pulling || app.busy}
             title="git pull --ff-only。早送りだけをして、マージコミットは作らない"
@@ -921,6 +921,16 @@
             {#if r.behind}<span class="badge info">未取り込み {r.behind}</span>{:else}<span class="muted">未取り込みなし</span>{/if}
             <span class="muted">(最後の fetch {when(r.lastFetchAt)} の時点。pull のときに取り直す)</span>
           </p>
+          {#if r.remoteNew}
+            <p class="small">
+              <span class="badge info">取り込み待ち</span>
+              リモートの <span class="mono">{r.remoteNew.branch}</span> の先頭
+              <span class="mono">{r.remoteNew.head.slice(0, 7)}</span>
+              {#if r.remoteNew.at}<span class="muted">({when(r.remoteNew.at)})</span>{/if}
+              が、まだ手元にありません
+              <span class="muted">(リモートの一覧を更新した時点)</span>
+            </p>
+          {/if}
           {#if dirtyCount}
             <p class="muted small">
               未コミットの変更があります。取り込むファイルと重ならなければそのまま残り、重なるときは git が何も変えずに止めます (変更は失われません)。

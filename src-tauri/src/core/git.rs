@@ -339,6 +339,19 @@ fn parse_log(out: &str, repo_id: &str) -> Vec<Commit> {
 /// fetch 1 回の上限。接続できない古いサーバーを待ち続けない
 const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// そのコミットが手元にあるか。`rev-parse -q --verify` は、無ければ 1、リポジトリを読めなければ 128 で終わる。
+/// 読めないとき (None) は「無い」と言わない (読めないリポジトリに印を付けないため)
+pub fn has_commit(path: &Path, sha: &str) -> Option<bool> {
+    if sha.is_empty() || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    match util::git_code(path, &["rev-parse", "-q", "--verify", &format!("{sha}^{{commit}}")])? {
+        0 => Some(true),
+        1 => Some(false),
+        _ => None,
+    }
+}
+
 /// `git fetch --all --prune`。裏で動くので、認証の画面やパスワードの入力は一切出さない
 /// (出せないときは失敗にする)。FETCH_TIMEOUT を過ぎたら打ち切る。
 pub fn fetch(path: &Path) -> Result<(), String> {

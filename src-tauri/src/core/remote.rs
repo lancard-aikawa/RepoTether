@@ -99,6 +99,96 @@ pub async fn fetch(account: &Account) -> Result<Vec<RemoteRepo>, String> {
     Ok(repos)
 }
 
+/// GraphQL で 1 回に問うリポジトリの数
+const HEADS_BATCH: usize = 50;
+
+/// GitHub の各リポジトリの既定ブランチの先頭のコミット (SHA と時刻) を GraphQL でまとめて取り、repos に書く。
+/// REST の一覧には先頭の SHA が無く、1 件ずつ問うと API の回数を使うため。トークンが要る (GraphQL は匿名では使えない)。
+/// 見られないリポジトリ (SSO の許可が無いなど) は空のまま残す。全体が失敗したときだけ Err
+pub async fn default_heads(account: &Account, repos: &mut [RemoteRepo]) -> Result<(), String> {
+    let token = account.token.trim();
+    if account.kind != "github" || token.is_empty() {
+        return Ok(());
+    }
+    let client = reqwest::Client::builder()
+        .user_agent("RepoTether")
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let url = graphql_url(&account.base_url);
+    let idx: Vec<usize> = (0..repos.len()).filter(|&i| repos[i].account_id == account.id).collect();
+    for chunk in idx.chunks(HEADS_BATCH) {
+        let names: Vec<(String, String)> = chunk.iter().map(|&i| owner_name(&repos[i])).collect();
+        let body = serde_json::json!({ "query": heads_query(&names) });
+        let resp = client
+            .post(&url)
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("既定ブランチの先頭を取れません: {e}"))?;
+        let status = resp.status();
+        let v: Value = resp.json().await.map_err(|e| format!("既定ブランチの先頭の応答を読めません: {e}"))?;
+        if !status.is_success() || v.get("data").is_none_or(|d| d.is_null()) {
+            let msg = v.pointer("/errors/0/message").or_else(|| v.get("message")).and_then(|m| m.as_str()).unwrap_or("");
+            return Err(format!("既定ブランチの先頭を取れません: {status} {}", util::truncate_chars(msg, 200)));
+        }
+        for (j, &i) in chunk.iter().enumerate() {
+            if let Some((branch, head, at)) = parse_head(&v, j) {
+                let r = &mut repos[i];
+                if r.default_branch.is_none() {
+                    r.default_branch = Some(branch);
+                }
+                r.default_head = Some(head);
+                r.default_head_at = at;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// api.github.com なら /graphql。GitHub Enterprise Server (https://<host>/api/v3) なら https://<host>/api/graphql
+fn graphql_url(base_url: &str) -> String {
+    let b = base_url.trim().trim_end_matches('/');
+    if b.is_empty() {
+        "https://api.github.com/graphql".into()
+    } else if let Some(host) = b.strip_suffix("/api/v3") {
+        format!("{host}/api/graphql")
+    } else {
+        format!("{b}/graphql")
+    }
+}
+
+fn owner_name(r: &RemoteRepo) -> (String, String) {
+    match r.full_name.split_once('/') {
+        Some((o, n)) => (o.to_string(), n.to_string()),
+        None => (r.owner.clone(), r.name.clone()),
+    }
+}
+
+/// r0: repository(owner:"o", name:"n") { ... } を並べた 1 つの問い。名前は JSON の文字列の書き方で引用する (GraphQL の文字列と同じ)
+fn heads_query(names: &[(String, String)]) -> String {
+    let q = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
+    let mut out = String::from("query{");
+    for (j, (o, n)) in names.iter().enumerate() {
+        out.push_str(&format!(
+            "r{j}:repository(owner:{},name:{}){{defaultBranchRef{{name target{{oid ...on Commit{{committedDate}}}}}}}} ",
+            q(o),
+            q(n)
+        ));
+    }
+    out.push('}');
+    out
+}
+
+/// 応答の data.r{j} から (ブランチ名, SHA, 時刻)。空のリポジトリ・見られないものは None
+fn parse_head(v: &Value, j: usize) -> Option<(String, String, Option<String>)> {
+    let r = v.get("data")?.get(format!("r{j}"))?.get("defaultBranchRef")?;
+    let branch = s(r, "name")?;
+    let target = r.get("target")?;
+    Some((branch, s(target, "oid")?, s(target, "committedDate")))
+}
+
 #[derive(Clone, Copy)]
 enum Kind {
     GitHub,
@@ -142,6 +232,50 @@ fn to_repo(account_id: &str, v: &Value) -> Option<RemoteRepo> {
         default_branch: s(v, "default_branch"),
         updated_at: s(v, "updated_at").or_else(|| s(v, "updated")),
         pushed_at: s(v, "pushed_at"),
+        default_head: None,
+        default_head_at: None,
         language: s(v, "language"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graphql_url_for_github_and_enterprise() {
+        assert_eq!(graphql_url(""), "https://api.github.com/graphql");
+        assert_eq!(graphql_url("https://api.github.com/"), "https://api.github.com/graphql");
+        assert_eq!(graphql_url("https://ghe.example.com/api/v3"), "https://ghe.example.com/api/graphql");
+    }
+
+    #[test]
+    fn heads_query_quotes_names() {
+        let q = heads_query(&[("lancard-aikawa".into(), "RepoTether".into()), ("o".into(), "a\"b".into())]);
+        assert!(q.starts_with("query{r0:repository(owner:\"lancard-aikawa\",name:\"RepoTether\")"));
+        assert!(q.contains("r1:repository(owner:\"o\",name:\"a\\\"b\")"));
+        assert!(q.contains("...on Commit{committedDate}"));
+    }
+
+    #[test]
+    fn parse_head_reads_branch_sha_and_date() {
+        let v: Value = serde_json::json!({
+            "data": {
+                "r0": { "defaultBranchRef": { "name": "main", "target": { "oid": "abc123", "committedDate": "2026-12-21T01:00:00Z" } } },
+                "r1": { "defaultBranchRef": null },
+                "r2": null
+            },
+            "errors": [{ "message": "Resource protected by organization SAML enforcement" }]
+        });
+        assert_eq!(parse_head(&v, 0), Some(("main".into(), "abc123".into(), Some("2026-12-21T01:00:00Z".into()))));
+        assert_eq!(parse_head(&v, 1), None); // 空のリポジトリ
+        assert_eq!(parse_head(&v, 2), None); // 見られない
+        assert_eq!(parse_head(&v, 3), None);
+    }
+
+    #[test]
+    fn owner_name_from_full_name() {
+        let r = RemoteRepo { full_name: "lancardcomdev/a-lamo-web".into(), ..Default::default() };
+        assert_eq!(owner_name(&r), ("lancardcomdev".into(), "a-lamo-web".into()));
+    }
 }

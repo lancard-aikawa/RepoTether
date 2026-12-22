@@ -24,17 +24,7 @@ pub const GIT_SAFE_CONFIG: &[&str] = &["-c", "core.fsmonitor=false"];
 /// `git -C <dir> <args>` を実行して標準出力を返す。失敗時は標準エラーを返す。
 /// 読むだけの操作なので、リポジトリの中の設定で決めた filter も使わない (repo_filter_overrides)
 pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(dir)
-        .args(GIT_SAFE_CONFIG)
-        .args(["-c", "core.quotepath=false", "-c", "color.ui=never"])
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0");
-    add_config_env(&mut cmd, &repo_filter_overrides(dir));
-    hide_window(&mut cmd);
-    let out = cmd
+    let out = git_cmd(dir, args)
         .output()
         .map_err(|e| format!("git を起動できません: {e}"))?;
     if !out.status.success() {
@@ -46,6 +36,25 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
         });
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// git を動かし、終了コードだけを返す (失敗の種類を終了コードで分けたいとき)。起動できなければ None
+pub fn git_code(dir: &Path, args: &[&str]) -> Option<i32> {
+    git_cmd(dir, args).output().ok()?.status.code()
+}
+
+fn git_cmd(dir: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .args(GIT_SAFE_CONFIG)
+        .args(["-c", "core.quotepath=false", "-c", "color.ui=never"])
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    add_config_env(&mut cmd, &repo_filter_overrides(dir));
+    hide_window(&mut cmd);
+    cmd
 }
 
 /// 設定を環境変数 (GIT_CONFIG_COUNT / GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n) で渡す。

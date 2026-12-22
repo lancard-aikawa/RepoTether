@@ -277,19 +277,76 @@ pub async fn fetch_remotes(cfg: &Config) -> (Vec<RemoteRepo>, Vec<SourceError>) 
     let mut errors = vec![];
     for a in cfg.accounts.iter().filter(|a| a.enabled) {
         // トークンは資格情報マネージャーから、呼ぶ直前に読む
-        let result = match a.resolve_token() {
-            Ok(token) => remote::fetch(&config::Account { token, ..a.clone() }).await,
-            Err(e) => Err(e),
+        let label = if a.label.is_empty() { &a.kind } else { &a.label };
+        let account = match a.resolve_token() {
+            Ok(token) => config::Account { token, ..a.clone() },
+            Err(e) => {
+                errors.push(SourceError { source: format!("remote:{}", a.id), message: format!("{label}: {e}") });
+                continue;
+            }
         };
-        match result {
-            Ok(rs) => repos.extend(rs),
-            Err(e) => errors.push(SourceError {
-                source: format!("remote:{}", a.id),
-                message: format!("{}: {e}", if a.label.is_empty() { &a.kind } else { &a.label }),
-            }),
+        match remote::fetch(&account).await {
+            Ok(mut rs) => {
+                // 既定ブランチの先頭 (GitHub だけ)。取れなくても一覧は使う
+                if let Err(e) = remote::default_heads(&account, &mut rs).await {
+                    errors.push(SourceError { source: format!("remote:{}", a.id), message: format!("{label}: {e}") });
+                }
+                repos.extend(rs);
+            }
+            Err(e) => errors.push(SourceError { source: format!("remote:{}", a.id), message: format!("{label}: {e}") }),
         }
     }
     (repos, errors)
+}
+
+/// 手元の各リポジトリについて、リモート一覧にある既定ブランチの先頭のコミットが手元にあるかを調べ、
+/// 無ければ remote_new に入れる (GitHub に、まだ fetch していない新しいコミットがある)。
+/// fetch はしない (`git cat-file -e` で手元の object を見るだけ)。自分が push したコミットは手元にあるので出ない。
+/// リモートは origin を先に見る。ローカルの更新でもリモートの更新でも、最後に呼んで決め直す
+pub fn mark_remote_new(snap: &mut Snapshot) {
+    let heads: HashMap<&str, &RemoteRepo> = snap
+        .remote_repos
+        .iter()
+        .filter(|r| r.default_head.is_some() && r.default_branch.is_some())
+        .map(|r| (r.key.as_str(), r))
+        .collect();
+    let jobs: Vec<(usize, PathBuf, model::RemoteNew)> = snap
+        .repos
+        .iter()
+        .enumerate()
+        .filter(|(_, repo)| repo.error.is_none())
+        .filter_map(|(i, repo)| {
+            let mut remotes: Vec<&model::Remote> = repo.remotes.iter().collect();
+            remotes.sort_by_key(|r| r.name != "origin");
+            let rr = remotes.iter().find_map(|r| r.key.as_deref().and_then(|k| heads.get(k)))?;
+            let new = model::RemoteNew {
+                branch: rr.default_branch.clone()?,
+                head: rr.default_head.clone()?,
+                at: rr.default_head_at.clone(),
+            };
+            Some((i, PathBuf::from(&repo.path), new))
+        })
+        .collect();
+    for repo in &mut snap.repos {
+        repo.remote_new = None;
+    }
+    let found: Mutex<Vec<(usize, model::RemoteNew)>> = Mutex::new(vec![]);
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::SeqCst);
+                let Some((idx, path, new)) = jobs.get(i) else { break };
+                if git::has_commit(path, &new.head) == Some(false) {
+                    found.lock().unwrap().push((*idx, new.clone()));
+                }
+            });
+        }
+    });
+    for (idx, new) in found.into_inner().unwrap() {
+        snap.repos[idx].remote_new = Some(new);
+    }
 }
 
 /// ローカルの読み直し結果に、前回のリモート一覧を引き継ぐ。
@@ -412,5 +469,62 @@ mod tests {
         assign_sessions(&mut sessions, &repos);
         let got: Vec<(bool, bool)> = sessions.iter().map(|s| (s.repo_id.is_some(), s.cwd_missing)).collect();
         assert_eq!(got, [(true, false), (false, false), (false, true), (false, true)]);
+    }
+
+    /// git init して空のコミットを 1 つ作り、その SHA を返す
+    fn real_repo(root: &Path) -> String {
+        let _ = std::fs::remove_dir_all(root);
+        std::fs::create_dir_all(root).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(root).args(args).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "first"]);
+        run(&["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn mark_remote_new_when_github_head_is_not_here() {
+        let root = std::env::temp_dir().join("repotether-remote-new-test");
+        let head = real_repo(&root);
+        let other = "0123456789abcdef0123456789abcdef01234567";
+        let local = |key: &str, error: Option<&str>| LocalRepo {
+            id: util::path_key(&root.to_string_lossy()),
+            path: root.to_string_lossy().into_owned(),
+            remotes: vec![
+                model::Remote { name: "upstream".into(), url: String::new(), key: Some("github.com/up/x".into()) },
+                model::Remote { name: "origin".into(), url: String::new(), key: Some(key.into()) },
+            ],
+            error: error.map(Into::into),
+            ..Default::default()
+        };
+        let remote = |key: &str, sha: &str| RemoteRepo {
+            key: key.into(),
+            default_branch: Some("main".into()),
+            default_head: Some(sha.into()),
+            default_head_at: Some("2026-12-21T01:00:00Z".into()),
+            ..Default::default()
+        };
+        let mut snap = Snapshot {
+            repos: vec![local("github.com/me/a", None), local("github.com/me/b", None), local("github.com/me/c", Some("dubious"))],
+            remote_repos: vec![
+                remote("github.com/me/a", &head),   // 手元にある (自分が push した)
+                remote("github.com/me/b", other),   // 手元に無い
+                remote("github.com/me/c", other),   // 読めないリポジトリには付けない
+                remote("github.com/up/x", other),   // origin を先に見るので、こちらは使わない
+            ],
+            ..Default::default()
+        };
+        snap.repos[0].remote_new = Some(Default::default()); // 前回の印は決め直す
+        mark_remote_new(&mut snap);
+        let got: Vec<Option<String>> = snap.repos.iter().map(|r| r.remote_new.as_ref().map(|n| n.head.clone())).collect();
+        assert_eq!(got, [None, Some(other.to_string()), None]);
+        assert_eq!(snap.repos[1].remote_new.as_ref().unwrap().branch, "main");
+        assert_eq!(git::has_commit(&root, &head), Some(true));
+        assert_eq!(git::has_commit(&root, other), Some(false));
+        assert_eq!(git::has_commit(&root, "HEAD; rm"), None, "SHA の形でなければ git に渡さない");
+        assert_eq!(git::has_commit(&root.join("no-such-dir"), other), None, "読めなければ「無い」と言わない");
     }
 }

@@ -898,6 +898,14 @@ async fn refresh_inner(
     } else {
         core::carry_remote(local, prev.as_ref())
     };
+    // GitHub の既定ブランチに、まだ fetch していない新しいコミットがあるか (手元の object を見るだけ)
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        let mut s = snap;
+        core::mark_remote_new(&mut s);
+        s
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     // LockWatch を使う設定なら、手元のリポジトリの一覧を targets.json に書く (中身が変わったときだけ)
     let (snap, err) = {
         let app2 = app.clone();

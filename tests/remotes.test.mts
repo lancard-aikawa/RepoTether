@@ -42,3 +42,16 @@ test("webUrlOf: Backlog は git のホストから Web の URL を作る", () =>
   );
   assert.equal(webUrlOf("https://u@github.com/a/b.git", "github.com/a/b"), "https://github.com/a/b");
 });
+
+test("behindBadge: fetch していない新しいコミットがあれば、数なしか「+」で出す", async () => {
+  const { behindBadge } = await import("../src/lib/remotes.ts");
+  const n = { branch: "main", head: "cd2e67e0123456789", at: "2026-12-20T03:00:00Z" };
+  assert.equal(behindBadge({ behind: 0, remoteNew: null }), null);
+  assert.deepEqual(behindBadge({ behind: 2, remoteNew: null }), { label: "取り込み待ち 2" });
+  const b = behindBadge({ behind: 0, remoteNew: n })!;
+  assert.equal(b.label, "取り込み待ち");
+  assert.match(b.detail!, /main に、まだ fetch していない.*cd2e67e、2026-12-20/);
+  assert.equal(behindBadge({ behind: 3, remoteNew: n })!.label, "取り込み待ち 3+");
+  // 前の版のスナップショット (remoteNew が無い) でも動く
+  assert.deepEqual(behindBadge({ behind: 1 } as any), { label: "取り込み待ち 1" });
+});
