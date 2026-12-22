@@ -20,10 +20,12 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// 窓を出さない git。取り込みで git を呼ぶときは必ずこれを使う。
 /// 読むだけなので通信させない: 部分クローン (promisor remote) で手元に無い object を読むと、git はリモートへ取りに行き、
 /// そのリポジトリの設定 (core.sshCommand・remote helper の別名など) のコマンドを動かす。
-/// RepoTether の util::GIT_NO_NETWORK_ENV と同じ値 ("none" だと none:: の remote helper を許すので "_")
+/// RepoTether の util::GIT_NO_NETWORK_ENV と同じ値 ("none" だと none:: の remote helper を許すので "_")。
+/// log.showSignature=true がリポジトリの設定にあると、署名付きのコミットを git log で読むだけで gpg.program を動かすので切る
 pub fn git_command() -> Command {
     let mut cmd = Command::new("git");
     cmd.env("GIT_NO_LAZY_FETCH", "1").env("GIT_ALLOW_PROTOCOL", "_");
+    cmd.args(["-c", "log.showSignature=false"]);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
@@ -397,6 +399,46 @@ mod tests {
     fn git(dir: &Path, args: &[&str]) {
         let ok = Command::new("git").arg("-C").arg(dir).args(args).status().unwrap().success();
         assert!(ok, "git {args:?}");
+    }
+
+    /// log.showSignature=true と、目印を書く gpg.program をリポジトリの設定に書き、署名付きに見えるコミットを置いても、
+    /// own_commits (git log --format=%H) で gpg.program を動かさないか (2026-12-22 に RepoTether で再現した)
+    #[test]
+    fn own_commits_does_not_run_gpg_program_from_repo_config() {
+        let root = std::env::temp_dir().join("offstage-gpg-test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let work = root.join("work");
+        git(&root, &["init", "-q", work.to_str().unwrap()]);
+        git(&work, &["config", "user.email", "t@example.invalid"]);
+        git(&work, &["config", "user.name", "t"]);
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        let read = |args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(&work).args(args).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let (tree, parent) = (read(&["rev-parse", "HEAD^{tree}"]), read(&["rev-parse", "HEAD"]));
+        // gpgsig の付いたコミットを手で作る (署名の中身は偽物でよい。確かめるために gpg.program が呼ばれるかを見る)
+        let body = format!(
+            "tree {tree}\nparent {parent}\nauthor t <t@example.invalid> 1700000000 +0000\n\
+             committer t <t@example.invalid> 1700000000 +0000\n\
+             gpgsig -----BEGIN PGP SIGNATURE-----\n \n iQ==\n -----END PGP SIGNATURE-----\n\nsigned\n"
+        );
+        fs::write(root.join("c.txt"), body).unwrap();
+        let signed = read(&["hash-object", "-t", "commit", "-w", root.join("c.txt").to_str().unwrap()]);
+        git(&work, &["update-ref", "HEAD", &signed]);
+        let marker = root.join("marker.txt");
+        let gpg = root.join("fakegpg.sh");
+        fs::write(&gpg, format!("#!/bin/sh\necho ran > '{}'\nexit 1\n", marker.to_string_lossy().replace('\\', "/"))).unwrap();
+        git(&work, &["config", "log.showSignature", "true"]);
+        git(&work, &["config", "gpg.program", &gpg.to_string_lossy().replace('\\', "/")]);
+        // この設定が本当に動くものか (動かないなら、下の検査は何も確かめていない)
+        read(&["log", "--format=%H"]);
+        assert!(marker.is_file(), "log.showSignature で gpg.program が動かない環境なので検査にならない");
+        fs::remove_file(&marker).unwrap();
+
+        assert_eq!(own_commits(&work).0, Some(2));
+        assert!(!marker.exists(), "own_commits で gpg.program が動いた");
     }
 
     #[test]

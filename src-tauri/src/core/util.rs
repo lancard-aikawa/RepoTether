@@ -18,8 +18,11 @@ pub fn hide_window(cmd: &mut Command) -> &mut Command {
 
 /// リポジトリの中で git を動かすときに必ず付ける設定。
 /// core.fsmonitor はリポジトリの中の設定 (.git/config) に書けて、書かれたコマンドを git status などが動かす。
-/// zip を展開したフォルダのように .git ごと人から来たリポジトリでは他人が書けるので、使わないと決めておく
-pub const GIT_SAFE_CONFIG: &[&str] = &["-c", "core.fsmonitor=false"];
+/// zip を展開したフォルダのように .git ごと人から来たリポジトリでは他人が書けるので、使わないと決めておく。
+/// log.showSignature=true も同じで、署名付きのコミットを git log で読むと (--format=%H でも) gpg.program を動かす。
+/// merge.verifySignatures=true は pull で取り込むコミットの署名を確かめるために gpg.program を動かす (2026-12-22 に再現)
+pub const GIT_SAFE_CONFIG: &[&str] =
+    &["-c", "core.fsmonitor=false", "-c", "log.showSignature=false", "-c", "merge.verifySignatures=false"];
 
 /// `git -C <dir> <args>` を実行して標準出力を返す。失敗時は標準エラーを返す。
 /// 読むだけの操作なので、リポジトリの中の設定で決めた filter も使わない (repo_filter_overrides)

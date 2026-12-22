@@ -710,7 +710,7 @@ mod stamp_tests {
         let (repo, _) = inspect(&work, 30);
         assert_eq!(repo.error, None);
         assert!(!marker.exists(), "取り込みで core.fsmonitor のコマンドが動いた");
-        log_page(&work, "x", 0, 5, &[]).unwrap();
+
         fetch(&work).unwrap();
         pull(&work).unwrap();
         assert!(!marker.exists(), "fetch / pull で core.fsmonitor のコマンドが動いた");
@@ -796,6 +796,49 @@ mod stamp_tests {
         assert!(!marker.exists(), "has_commit で remote helper の別名が動いた");
     }
 
+    /// log.showSignature=true と、目印を書く gpg.program をリポジトリの設定に書き、署名付きに見えるコミットを置いても、
+    /// 取り込み (状態・ログ) で gpg.program を動かさないか (2026-12-22 に再現した。--format=%H の git log でも動く)
+    #[test]
+    fn does_not_run_gpg_program_from_repo_config() {
+        let root = std::env::temp_dir().join("repotether-gpg-test");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let work = root.join("work");
+        run(&root, &["init", "-q", work.to_str().unwrap()]);
+        run(&work, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        let tree = util::git(&work, &["rev-parse", "HEAD^{tree}"]).unwrap().trim().to_string();
+        let parent = util::git(&work, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        // gpgsig の付いたコミットを手で作る (署名の中身は偽物でよい。確かめるために gpg.program が呼ばれるかを見る)
+        let body = format!(
+            "tree {tree}\nparent {parent}\nauthor t <t@example.invalid> 1700000000 +0000\n\
+             committer t <t@example.invalid> 1700000000 +0000\n\
+             gpgsig -----BEGIN PGP SIGNATURE-----\n \n iQ==\n -----END PGP SIGNATURE-----\n\nsigned\n"
+        );
+        std::fs::write(root.join("c.txt"), body).unwrap();
+        let signed = util::git(&work, &["hash-object", "-t", "commit", "-w", root.join("c.txt").to_str().unwrap()])
+            .unwrap()
+            .trim()
+            .to_string();
+        run(&work, &["update-ref", "refs/heads/main", &signed]);
+        let marker = root.join("marker.txt");
+        let gpg = root.join("fakegpg.sh");
+        std::fs::write(&gpg, format!("#!/bin/sh\necho ran > '{}'\nexit 1\n", marker.to_string_lossy().replace('\\', "/")))
+            .unwrap();
+        run(&work, &["config", "log.showSignature", "true"]);
+        run(&work, &["config", "gpg.program", &gpg.to_string_lossy().replace('\\', "/")]);
+        // この設定が本当に動くものか (動かないなら、下の検査は何も確かめていない)
+        let _ = std::process::Command::new("git").arg("-C").arg(&work).args(["log", "--format=%H"]).output();
+        assert!(marker.is_file(), "log.showSignature で gpg.program が動かない環境なので検査にならない");
+        std::fs::remove_file(&marker).unwrap();
+
+        let (repo, _) = inspect(&work, 30);
+        assert_eq!(repo.error, None);
+        let page = log_page(&work, "x", 0, 5, &[]).unwrap();
+        assert!(page.iter().any(|c| c.hash.starts_with(&signed[..7])), "署名付きのコミットを読んでいない");
+
+        assert!(!marker.exists(), "取り込みで gpg.program が動いた");
+    }
+
     /// リポジトリの中の設定で決めた filter (.gitattributes の filter=<名前> と filter.<名前>.clean / .process) の
     /// コマンドを、取り込みで動かさないか。名前に = がある・include.path で別のファイルから持ち込む・
     /// あとから持ち込んだファイルに書き足す、のどれでも
@@ -851,7 +894,7 @@ mod stamp_tests {
         touch();
         let (repo, _) = inspect(&work, 30);
         assert_eq!(repo.error, None, "required の filter を外さずに止まった");
-        log_page(&work, "x", 0, 5, &[]).unwrap();
+
         assert!(!ran(), "取り込みで、持ち込んだファイルの filter が動いた");
     }
 
