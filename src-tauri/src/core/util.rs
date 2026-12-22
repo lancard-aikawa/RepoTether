@@ -38,9 +38,18 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// git を動かし、終了コードだけを返す (失敗の種類を終了コードで分けたいとき)。起動できなければ None
+/// git を動かし、終了コードだけを返す (失敗の種類を終了コードで分けたいとき)。起動できなければ None。
+/// 手元の object を見るだけの問いに使う。部分クローン (promisor remote) で無い object を問うと、git はリモートへ
+/// 取りに行き、そのリポジトリの設定 (core.sshCommand など) のコマンドを動かす。取りに行かせない:
+/// GIT_NO_LAZY_FETCH (git 2.45 から) と、古い git でも通信そのものを止める GIT_ALLOW_PROTOCOL=none
 pub fn git_code(dir: &Path, args: &[&str]) -> Option<i32> {
-    git_cmd(dir, args).output().ok()?.status.code()
+    git_cmd(dir, args)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "none")
+        .output()
+        .ok()?
+        .status
+        .code()
 }
 
 fn git_cmd(dir: &Path, args: &[&str]) -> Command {

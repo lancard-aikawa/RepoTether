@@ -716,6 +716,40 @@ mod stamp_tests {
         assert!(!marker.exists(), "fetch / pull で core.fsmonitor のコマンドが動いた");
     }
 
+    /// 部分クローン (promisor remote) で無いコミットを has_commit で問うても、git がリモートへ取りに行って
+    /// そのリポジトリの core.sshCommand を動かさないか。「無い」(Some(false)) と答えるか
+    #[test]
+    fn has_commit_does_not_lazy_fetch_from_repo_config() {
+        let root = std::env::temp_dir().join("repotether-lazy-fetch-test");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let work = root.join("work");
+        run(&root, &["init", "-q", work.to_str().unwrap()]);
+        std::fs::write(work.join("f.txt"), "1").unwrap();
+        run(&work, &["add", "f.txt"]);
+        run(&work, &["commit", "-q", "-m", "a"]);
+        let head = util::git(&work, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let marker = root.join("marker.txt");
+        run(&work, &["config", "remote.origin.url", "ssh://example.invalid/x.git"]);
+        run(&work, &["config", "remote.origin.promisor", "true"]);
+        run(&work, &["config", "extensions.partialClone", "origin"]);
+        let cmd = format!("echo ran > '{}' #", marker.to_string_lossy().replace('\\', "/"));
+        run(&work, &["config", "core.sshCommand", &cmd]);
+        let missing = "0123456789abcdef0123456789abcdef01234567";
+        // この設定が本当に動くものか (動かないなら、下の検査は何も確かめていない)
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&work)
+            .args(["rev-parse", "-q", "--verify", &format!("{missing}^{{commit}}")])
+            .output();
+        assert!(marker.is_file(), "lazy fetch で core.sshCommand が動かない環境なので検査にならない");
+        std::fs::remove_file(&marker).unwrap();
+
+        assert_eq!(has_commit(&work, missing), Some(false));
+        assert_eq!(has_commit(&work, &head), Some(true));
+        assert!(!marker.exists(), "has_commit で core.sshCommand が動いた");
+    }
+
     /// リポジトリの中の設定で決めた filter (.gitattributes の filter=<名前> と filter.<名前>.clean / .process) の
     /// コマンドを、取り込みで動かさないか。名前に = がある・include.path で別のファイルから持ち込む・
     /// あとから持ち込んだファイルに書き足す、のどれでも
