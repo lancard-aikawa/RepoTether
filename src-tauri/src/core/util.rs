@@ -38,19 +38,18 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// git を動かし、終了コードだけを返す (失敗の種類を終了コードで分けたいとき)。起動できなければ None。
-/// 手元の object を見るだけの問いに使う。部分クローン (promisor remote) で無い object を問うと、git はリモートへ
-/// 取りに行き、そのリポジトリの設定 (core.sshCommand など) のコマンドを動かす。取りに行かせない:
-/// GIT_NO_LAZY_FETCH (git 2.45 から) と、古い git でも通信そのものを止める GIT_ALLOW_PROTOCOL=none
+/// git を動かし、終了コードだけを返す (失敗の種類を終了コードで分けたいとき)。起動できなければ None
 pub fn git_code(dir: &Path, args: &[&str]) -> Option<i32> {
-    git_cmd(dir, args)
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_ALLOW_PROTOCOL", "none")
-        .output()
-        .ok()?
-        .status
-        .code()
+    git_cmd(dir, args).output().ok()?.status.code()
 }
+
+/// 読むだけの git に付ける環境変数。通信させない。
+/// 部分クローン (promisor remote) で手元に無い object を読むと、git はリモートへ取りに行き (lazy fetch)、
+/// そのリポジトリの設定 (core.sshCommand・remote helper の別名など) のコマンドを動かす (2026-12-22 に再現)。
+/// GIT_NO_LAZY_FETCH は git 2.45 から。古い git でも止まるよう、通信の方法の許可を空にする
+/// (GIT_ALLOW_PROTOCOL は許す名前の並び。"none" だと none:: の remote helper を許してしまうので、名前になれない "_")。
+/// fetch・pull・clone は自前で git を起動するので、ここは通らない
+pub const GIT_NO_NETWORK_ENV: &[(&str, &str)] = &[("GIT_NO_LAZY_FETCH", "1"), ("GIT_ALLOW_PROTOCOL", "_")];
 
 fn git_cmd(dir: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
@@ -60,7 +59,8 @@ fn git_cmd(dir: &Path, args: &[&str]) -> Command {
         .args(["-c", "core.quotepath=false", "-c", "color.ui=never"])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0");
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .envs(GIT_NO_NETWORK_ENV.iter().copied());
     add_config_env(&mut cmd, &repo_filter_overrides(dir));
     hide_window(&mut cmd);
     cmd

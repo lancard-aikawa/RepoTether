@@ -17,9 +17,13 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// 窓を出さない git。取り込みで git を呼ぶときは必ずこれを使う
+/// 窓を出さない git。取り込みで git を呼ぶときは必ずこれを使う。
+/// 読むだけなので通信させない: 部分クローン (promisor remote) で手元に無い object を読むと、git はリモートへ取りに行き、
+/// そのリポジトリの設定 (core.sshCommand・remote helper の別名など) のコマンドを動かす。
+/// RepoTether の util::GIT_NO_NETWORK_ENV と同じ値 ("none" だと none:: の remote helper を許すので "_")
 pub fn git_command() -> Command {
     let mut cmd = Command::new("git");
+    cmd.env("GIT_NO_LAZY_FETCH", "1").env("GIT_ALLOW_PROTOCOL", "_");
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd

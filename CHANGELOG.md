@@ -5,7 +5,7 @@
 
 ## 未公開
 
-- 0.22.0 の「取り込み待ち」の確かめで、部分クローン (promisor remote) のリポジトリだと、git が無いコミットをリモートへ取りに行き、そのリポジトリの設定 (`core.sshCommand` など) のコマンドを動かすことがあったのを直した。確かめでは取りに行かせない (`GIT_NO_LAZY_FETCH` と `GIT_ALLOW_PROTOCOL=none`)
+- 部分クローン (promisor remote) のリポジトリで、手元に無い object を読むと git がリモートへ取りに行き、そのリポジトリの設定 (`core.sshCommand`・remote helper の別名など) のコマンドを動かすことがあったのを直した。0.22.0 の「取り込み待ち」の確かめ (手元に無いコミットを問う) で起きやすかった。RepoTether と Offstage の、読むだけの git では通信させない (`GIT_NO_LAZY_FETCH=1` と `GIT_ALLOW_PROTOCOL=_`)
 
 ## 0.22.0
 

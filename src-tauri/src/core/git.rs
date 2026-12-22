@@ -716,38 +716,84 @@ mod stamp_tests {
         assert!(!marker.exists(), "fetch / pull で core.fsmonitor のコマンドが動いた");
     }
 
-    /// 部分クローン (promisor remote) で無いコミットを has_commit で問うても、git がリモートへ取りに行って
-    /// そのリポジトリの core.sshCommand を動かさないか。「無い」(Some(false)) と答えるか
-    #[test]
-    fn has_commit_does_not_lazy_fetch_from_repo_config() {
-        let root = std::env::temp_dir().join("repotether-lazy-fetch-test");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+    /// 部分クローン (promisor remote) に見せかけたリポジトリ。remote.origin.url と、通信のときに動く設定を 1 つ書く。
+    /// (作業フォルダ, HEAD の SHA, 目印のファイル) を返す。目印のファイルができたら、設定のコマンドが動いたということ
+    fn promisor_repo(root: &Path, url: &str, key: &str) -> (std::path::PathBuf, String, std::path::PathBuf) {
+        let _ = std::fs::remove_dir_all(root);
+        std::fs::create_dir_all(root).unwrap();
         let work = root.join("work");
-        run(&root, &["init", "-q", work.to_str().unwrap()]);
+        run(root, &["init", "-q", work.to_str().unwrap()]);
         std::fs::write(work.join("f.txt"), "1").unwrap();
         run(&work, &["add", "f.txt"]);
         run(&work, &["commit", "-q", "-m", "a"]);
         let head = util::git(&work, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
         let marker = root.join("marker.txt");
-        run(&work, &["config", "remote.origin.url", "ssh://example.invalid/x.git"]);
+        run(&work, &["config", "remote.origin.url", url]);
         run(&work, &["config", "remote.origin.promisor", "true"]);
         run(&work, &["config", "extensions.partialClone", "origin"]);
         let cmd = format!("echo ran > '{}' #", marker.to_string_lossy().replace('\\', "/"));
-        run(&work, &["config", "core.sshCommand", &cmd]);
-        let missing = "0123456789abcdef0123456789abcdef01234567";
-        // この設定が本当に動くものか (動かないなら、下の検査は何も確かめていない)
-        let _ = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&work)
-            .args(["rev-parse", "-q", "--verify", &format!("{missing}^{{commit}}")])
-            .output();
-        assert!(marker.is_file(), "lazy fetch で core.sshCommand が動かない環境なので検査にならない");
-        std::fs::remove_file(&marker).unwrap();
+        let value = if key.starts_with("alias.") { format!("!{cmd}") } else { cmd };
+        run(&work, &["config", key, &value]);
+        (work, head, marker)
+    }
 
-        assert_eq!(has_commit(&work, missing), Some(false));
+    /// 守りを付けずに git を動かし (envs だけ足す)、目印ができたか。できたら消しておく
+    fn plain_runs_marker(work: &Path, marker: &Path, args: &[&str], envs: &[(&str, &str)]) -> bool {
+        let _ = std::process::Command::new("git").arg("-C").arg(work).args(args).envs(envs.iter().copied()).output();
+        let ran = marker.is_file();
+        let _ = std::fs::remove_file(marker);
+        ran
+    }
+
+    const MISSING: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// 無いコミットを has_commit で問うても、取り込みで手元に無い object を読んでも、git がリモートへ取りに行って
+    /// そのリポジトリの core.sshCommand を動かさないか (2026-12-22 に再現した)。「無い」は Some(false) と答えるか
+    #[test]
+    fn does_not_lazy_fetch_with_repo_ssh_command() {
+        let (work, head, marker) =
+            promisor_repo(&std::env::temp_dir().join("repotether-lazy-ssh-test"), "ssh://example.invalid/x.git", "core.sshCommand");
+        let verify = format!("{MISSING}^{{commit}}");
+        assert!(
+            plain_runs_marker(&work, &marker, &["rev-parse", "-q", "--verify", &verify], &[]),
+            "lazy fetch で core.sshCommand が動かない環境なので検査にならない"
+        );
+        assert_eq!(has_commit(&work, MISSING), Some(false));
         assert_eq!(has_commit(&work, &head), Some(true));
         assert!(!marker.exists(), "has_commit で core.sshCommand が動いた");
+
+        // HEAD の tree を消して、取り込み (状態・ログ) が手元に無い object を読む形にする
+        let tree = util::git(&work, &["rev-parse", "HEAD^{tree}"]).unwrap().trim().to_string();
+        let obj = work.join(".git/objects").join(&tree[..2]).join(&tree[2..]);
+        let mut perm = std::fs::metadata(&obj).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        std::fs::set_permissions(&obj, perm).unwrap();
+        std::fs::remove_file(&obj).unwrap();
+        assert!(plain_runs_marker(&work, &marker, &["ls-tree", "HEAD"], &[]), "tree が無くても取りに行かない環境なので検査にならない");
+        let _ = inspect(&work, 30);
+        let _ = log_page(&work, "x", 0, 5, &[]);
+        assert!(!marker.exists(), "取り込みで core.sshCommand が動いた");
+    }
+
+    /// 古い git (GIT_NO_LAZY_FETCH が効かない) を想定し、通信の許可を空にする方だけで止まるか。
+    /// GIT_ALLOW_PROTOCOL=none だと none:: の remote helper が許され、別名 alias.remote-none のコマンドが動いた
+    #[test]
+    fn protocol_fallback_blocks_none_remote_helper() {
+        let (work, _, marker) =
+            promisor_repo(&std::env::temp_dir().join("repotether-lazy-none-test"), "none::x", "alias.remote-none");
+        let verify = format!("{MISSING}^{{commit}}");
+        let args = ["rev-parse", "-q", "--verify", verify.as_str()];
+        assert!(plain_runs_marker(&work, &marker, &args, &[]), "none:: の別名が動かない環境なので検査にならない");
+        assert!(
+            plain_runs_marker(&work, &marker, &args, &[("GIT_ALLOW_PROTOCOL", "none")]),
+            "GIT_ALLOW_PROTOCOL=none で止まるなら、この検査は値の違いを確かめていない"
+        );
+        let fallback: Vec<(&str, &str)> =
+            util::GIT_NO_NETWORK_ENV.iter().copied().filter(|(k, _)| *k == "GIT_ALLOW_PROTOCOL").collect();
+        assert!(!plain_runs_marker(&work, &marker, &args, &fallback), "GIT_ALLOW_PROTOCOL だけでは止まらなかった");
+        assert_eq!(has_commit(&work, MISSING), Some(false));
+        assert!(!marker.exists(), "has_commit で remote helper の別名が動いた");
     }
 
     /// リポジトリの中の設定で決めた filter (.gitattributes の filter=<名前> と filter.<名前>.clean / .process) の
