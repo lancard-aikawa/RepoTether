@@ -403,7 +403,7 @@ export interface ToolItem {
   eol: { product: string; cycle: string; date: string | null; state: "ended" | "soon" | "ok" } | null;
   /** 前回調べたときに無かった更新 */
   new: boolean;
-  /** twin:<key>・pinned・pinned:<件数>・running:<名前>・manual・old:<版>・same */
+  /** twin:<key>・pinned・pinned:<件数>・running:<名前>・manual・old:<版>・same・noupgrade (ToolKeeper 0.5.2 から) */
   notes: string[];
   packages: { installed: number; outdated: number; names: string[] } | null;
 }

@@ -73,6 +73,13 @@ test("noteParts は ToolKeeper の言葉にそろえる", () => {
   ]);
 });
 
+test("winget が上げられないと判断した版 (noupgrade) は更新できる扱いにしない", () => {
+  // NVM for Windows: 入れたのは PC 全体、winget の 2.0.1 はユーザーだけで 0x8A15002B (2026-12-18)
+  const nvm = item("winget:AuthorSoftware.NVMWindows", "B", { notes: ["noupgrade"] });
+  assert.equal(t.canUpdate(nvm), false);
+  assert.deepEqual(t.noteParts(nvm), ["winget では上げられない (手で上げる)"]);
+});
+
 test("isStale は 8 日より前を止まっているとみなす", () => {
   const at = "2026-10-28T09:00:00+09:00";
   const day = 24 * 3600 * 1000;

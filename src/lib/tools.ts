@@ -30,9 +30,9 @@ export function tabCount(check: ToolCheck | null | undefined): number {
 
 const eolBad = (it: ToolItem) => !!it.eol && it.eol.state !== "ok";
 
-/** ToolKeeper の画面で更新のボタンが付くもの (A・B で新しい版があり、手で入れた PHP ではない) */
+/** ToolKeeper の画面で更新のボタンが付くもの (A・B で新しい版があり、手で入れた PHP でも、winget が上げられないと判断した版でもない) */
 export function canUpdate(it: ToolItem): boolean {
-  return (it.tier === "A" || it.tier === "B") && it.updatable && !it.notes.includes("manual");
+  return (it.tier === "A" || it.tier === "B") && it.updatable && !it.notes.includes("manual") && !it.notes.includes("noupgrade");
 }
 
 /** 表に出す行。並びは check.json のまま (E → A → B → C → D)。既定では C・D を隠す (サポート終了の物は出す) */
@@ -66,6 +66,8 @@ export function noteParts(it: ToolItem): string[] {
               ? `動いている: ${val}`
               : kind === "same"
                 ? "winget は更新ありと出すが、版の書き方が違うだけで最新"
+                : kind === "noupgrade"
+                ? "winget では上げられない (手で上げる)"
                 : kind === "pinned"
                 ? val
                   ? `pin ${val} 件`
