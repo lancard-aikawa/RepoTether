@@ -61,6 +61,13 @@
     prefs.tab = t;
     savePrefs();
   }
+
+  /** タブが描けなかったときの説明。SvelteKit が {status, message} に包み直していることがある (元の例外はコンソールに出す) */
+  function failedText(e: unknown): string {
+    if (e instanceof Error) return e.message;
+    const m = (e as { message?: unknown } | null)?.message;
+    return typeof m === "string" ? m : String(e);
+  }
 </script>
 
 <div class="shell">
@@ -145,22 +152,37 @@
           <p>データがありません。「更新」を押してください。</p>
         {/if}
       </div>
-    {:else if prefs.tab === "state"}
-      <StateView {projects} {now} />
-    {:else if prefs.tab === "inbox"}
-      <InboxView {now} {projects} />
-    {:else if prefs.tab === "history"}
-      <HistoryView projects={visible} />
-    {:else if prefs.tab === "graph"}
-      <GraphView projects={visible} {now} />
-    {:else if prefs.tab === "report"}
-      <ReportView projects={visible} />
-    {:else if prefs.tab === "vulns"}
-      <VulnsView projects={visible} {now} />
-    {:else if prefs.tab === "tools"}
-      <ToolsView {now} />
     {:else}
-      <SettingsView {projects} />
+      <!-- タブの中で例外が起きても、窓全体を SvelteKit の 500 にしない。そのタブにだけエラーを出し、ほかのタブは使えるままにする
+           (タブを替えたら囲みを作り直す) -->
+      {#key prefs.tab}
+        <svelte:boundary onerror={(e) => console.error("tab", prefs.tab, e)}>
+          {#if prefs.tab === "state"}
+            <StateView {projects} {now} />
+          {:else if prefs.tab === "inbox"}
+            <InboxView {now} {projects} />
+          {:else if prefs.tab === "history"}
+            <HistoryView projects={visible} />
+          {:else if prefs.tab === "graph"}
+            <GraphView projects={visible} {now} />
+          {:else if prefs.tab === "report"}
+            <ReportView projects={visible} />
+          {:else if prefs.tab === "vulns"}
+            <VulnsView projects={visible} {now} />
+          {:else if prefs.tab === "tools"}
+            <ToolsView {now} />
+          {:else}
+            <SettingsView {projects} />
+          {/if}
+          {#snippet failed(error, reset)}
+            <div class="empty tab-failed" role="alert">
+              <p><span class="badge high">表示エラー</span> このタブを表示できませんでした。ほかのタブは使えます。</p>
+              <p class="muted mono small">{failedText(error)}</p>
+              <div><button class="primary" onclick={reset} title="このタブを描き直す">↻ 再表示</button></div>
+            </div>
+          {/snippet}
+        </svelte:boundary>
+      {/key}
     {/if}
   </main>
 
@@ -303,6 +325,12 @@
   .empty {
     margin: auto;
     text-align: center;
+  }
+
+  .tab-failed {
+    max-width: 640px;
+    padding: 16px;
+    overflow-wrap: anywhere;
   }
 
   .toast {

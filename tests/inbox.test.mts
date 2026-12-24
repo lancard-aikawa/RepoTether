@@ -45,6 +45,22 @@ test("未読が先、その中は新しい順。アカウントをまたいで�
   assert.deepEqual(ib.allItems(null), []);
 });
 
+test("同じ通知が 2 度入っていたら 1 件にする (一覧の鍵が重なると Svelte が例外を投げ、窓が 500 になる)", () => {
+  const inbox = {
+    accounts: [
+      acc([item("1", { updatedAt: "2026-12-24T00:38:00Z", title: "new" }), item("2"), item("1", { updatedAt: "2026-12-24T00:30:00Z", title: "old" })]),
+      // 別のアカウントの同じ ID は別の通知
+      acc([item("1", { accountId: "a2" })], { accountId: "a2" }),
+    ],
+  };
+  const all = ib.allItems(inbox);
+  assert.deepEqual(
+    all.map((x) => `${x.accountId}:${x.id}`),
+    ["a1:1", "a1:2", "a2:1"],
+  );
+  assert.equal(all.find((x) => x.accountId === "a1" && x.id === "1")!.title, "new");
+});
+
 test("絞り込みはリポジトリ・理由・種類の積", () => {
   const items = [
     item("1"),

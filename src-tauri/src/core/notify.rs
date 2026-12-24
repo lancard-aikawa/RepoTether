@@ -195,7 +195,14 @@ pub async fn fetch(account: &Account, participating: bool, if_none_match: Option
             break;
         }
     }
-    Ok(Fetched::Items { items, etag, poll_interval })
+    Ok(Fetched::Items { items: dedup_by_id(items), etag, poll_interval })
+}
+
+/// 同じ通知を 1 件にする。ページを順に読む途中で新しい通知が来ると、境目がずれて同じ通知が 2 つのページに入る。
+/// 画面は ID を鍵に並べるので、重なると描けない。先に出た方 (新しい方のページ) を残す
+fn dedup_by_id(items: Vec<Notification>) -> Vec<Notification> {
+    let mut seen = std::collections::HashSet::new();
+    items.into_iter().filter(|n| seen.insert(n.id.clone())).collect()
 }
 
 /// GitHub に書く操作。本人が「済」「黙」を押し、設定で GitHub への書き込みを入れているときだけ呼ぶ
@@ -396,6 +403,19 @@ mod tests {
         assert_eq!(n.web_url, "https://github.com/o/r/issues/412");
         assert!(n.unread);
         assert_eq!(n.last_read_at, None);
+    }
+
+    #[test]
+    fn keeps_one_of_each_thread_across_shifted_pages() {
+        let one = |id: &str, title: &str| {
+            let mut v = sample();
+            v["id"] = json!(id);
+            v["subject"]["title"] = json!(title);
+            parse("a", &v).unwrap()
+        };
+        let items = vec![one("1", "new"), one("2", "b"), one("1", "old"), one("3", "c")];
+        let got: Vec<(String, String)> = dedup_by_id(items).into_iter().map(|n| (n.id, n.title)).collect();
+        assert_eq!(got, vec![("1".into(), "new".into()), ("2".into(), "b".into()), ("3".into(), "c".into())]);
     }
 
     #[test]

@@ -84,7 +84,15 @@ export function repoName(repo: string): string {
 /** 全アカウントの通知を 1 つに並べる。未読が先、その中は更新の新しい順 */
 export function allItems(inbox: Inbox | null): InboxItem[] {
   if (!inbox) return [];
-  const items = inbox.accounts.flatMap((a) => a.items);
+  // 同じ通知が 2 度入っていることがある (取る途中で新しい通知が来て、ページの境目がずれる)。
+  // 一覧は「アカウント:ID」を鍵に並べるので、重なると Svelte が例外を投げる。先に出た方 (新しいページ) を残す
+  const seen = new Set<string>();
+  const items = inbox.accounts.flatMap((a) => a.items).filter((x) => {
+    const k = x.accountId + ":" + x.id;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
   return items.sort((a, b) => Number(b.unread) - Number(a.unread) || Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
 }
 
