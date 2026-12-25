@@ -148,7 +148,7 @@ pub async fn default_heads(account: &Account, repos: &mut [RemoteRepo]) -> Resul
 }
 
 /// api.github.com なら /graphql。GitHub Enterprise Server (https://<host>/api/v3) なら https://<host>/api/graphql
-fn graphql_url(base_url: &str) -> String {
+pub(super) fn graphql_url(base_url: &str) -> String {
     let b = base_url.trim().trim_end_matches('/');
     if b.is_empty() {
         "https://api.github.com/graphql".into()

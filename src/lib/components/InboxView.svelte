@@ -14,7 +14,7 @@
 
   let { now, projects }: { now: number; projects: Project[] } = $props();
 
-  type View = "main" | "hide" | "snoozed" | "done" | "muted";
+  type View = "main" | "closed" | "hide" | "snoozed" | "done" | "muted";
   let view = $state<View>("main");
   let filter = $state<ib.ViewFilter>({ ...ib.NO_FILTER });
   let showDim = $state(false);
@@ -86,6 +86,7 @@
   });
   const filtering = $derived(!!filter.repo || !!filter.reason || filter.kind !== "all");
   const errors = $derived((app.inbox?.accounts ?? []).filter((a) => a.error));
+  const stateErrors = $derived((app.inbox?.accounts ?? []).filter((a) => !a.error && a.stateError));
   const ruleErrors = $derived(rules.map((r, i) => ({ i, e: ib.compileRule(r).error })).filter((x) => x.e));
   /** いちばん古い取得の時刻 (アカウントが複数あるとき) */
   const fetchedAt = $derived.by(() => {
@@ -95,6 +96,7 @@
 
   const VIEWS: { id: View; label: string; tip: string }[] = [
     { id: "main", label: "新着", tip: "規則で「出す」「薄く」になったもの (薄くは下に畳む)" },
+    { id: "closed", label: "閉じた", tip: "GitHub で閉じた Issue・マージや取り下げで閉じた PR。閉じた後の返信や言及もここに入る" },
     { id: "hide", label: "隠す", tip: "規則で「隠す」になったもの" },
     { id: "snoozed", label: "後で", tip: "「後で」で期限まで外したもの" },
     { id: "done", label: "済", tip: "「済」にしたもの。新しい動きがあれば新着に戻る" },
@@ -167,6 +169,7 @@
   {@const n = ib.numberOf(it)}
   {@const k = key(it)}
   {@const place = placeOf(it)}
+  {@const st = ib.stateTag(it)}
   <tr class:read={!it.unread} class:dim={c.bucket === "dim"}>
     <td>
       <span class="badge {it.reason === 'assign' || it.reason === 'review_requested' ? 'mid' : it.reason === 'mention' ? 'info' : 'low'}" title={ruleTip(c)}
@@ -177,6 +180,7 @@
     <td>
       <div class="c-title">
         <span class="kind">{ib.typeLabel(it.subjectType)}{#if n != null}{" "}<span class="num">#{n}</span>{/if}</span>
+        {#if st}<span class="state-tag" title={st.tip}>{st.label}</span>{/if}
         <span class="title" title={it.title}>{it.title}</span>
         {#if c.bucket === "snoozed"}<span class="note">〜{untilText(it)}</span>{/if}
         {#if c.bucket === "hide" && c.rule != null}<span class="note" title={ib.describeRule(rules[c.rule])}>規則 {c.rule + 1}</span>{/if}
@@ -196,7 +200,7 @@
           <button onclick={() => (cloning = place.remote)} title="手元にありません。クローンする">⇣ クローン</button>
         {/if}
         <button onclick={() => open(it.webUrl)} title="ブラウザで開く ({it.webUrl})">↗ 開く</button>
-        {#if c.bucket === "show" || c.bucket === "dim" || c.bucket === "hide"}
+        {#if c.bucket === "show" || c.bucket === "dim" || c.bucket === "hide" || c.bucket === "closed"}
           <button onclick={() => act(it, { kind: "done" })} title="一覧から外す。このスレッドに新しい動きがあれば戻る (GitHub は既読にしない)">✓ 済</button>
           <span class="menu-host">
             <button
@@ -273,6 +277,9 @@
 
     {#each errors as a (a.accountId)}
       <p class="err">{a.label}: {a.error}</p>
+    {/each}
+    {#each stateErrors as a (a.accountId)}
+      <p class="muted small">{a.label}: {a.stateError} (状態の分からないものは新着に出しています)</p>
     {/each}
     {#each ruleErrors as r (r.i)}
       <p class="err">規則 {r.i + 1}: {r.e} (この規則はどれにも当たりません)</p>
@@ -481,6 +488,18 @@
     flex: none;
     font-size: 12px;
     color: var(--ink-2);
+  }
+
+  /* 状態の札 (押せない)。枠も影も付けない平らな札にし、押せるボタンと形で分ける */
+  .state-tag {
+    flex: none;
+    padding: 0 6px;
+    border-radius: 3px;
+    background: var(--surface-2);
+    color: var(--ink-2);
+    font-size: 11.5px;
+    white-space: nowrap;
+    cursor: default;
   }
 
   .title {

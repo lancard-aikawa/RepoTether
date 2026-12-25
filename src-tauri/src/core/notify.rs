@@ -45,6 +45,12 @@ pub struct Notification {
     pub updated_at: String,
     pub unread: bool,
     pub last_read_at: Option<String>,
+    /// Issue / PR の状態: open / closed / merged。取れなかった (見られない・種類が違う) ものは None
+    pub state: Option<String>,
+    /// Issue を閉じた理由 (completed / not_planned / duplicate)。PR と開いているものは None
+    pub state_reason: Option<String>,
+    /// state を読んだときの updated_at。今の updated_at と同じなら読み直さない
+    pub state_for: Option<String>,
 }
 
 /// アカウント 1 つ分の取得結果
@@ -64,6 +70,8 @@ pub struct AccountInbox {
     pub items: Vec<Notification>,
     /// 最後の取得の失敗。成功すれば消える。失敗しても items は前回のまま残す
     pub error: Option<String>,
+    /// Issue / PR の状態を読めなかったときの理由。通知は取れているので error とは分ける (状態の分からないものは新着に出す)
+    pub state_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -104,9 +112,10 @@ pub async fn refresh(cfg: &Config, prev: Inbox, force: bool) -> Inbox {
         }
         let etag = if !force && acc.participating == cfg.inbox.participating { acc.etag.clone() } else { None };
         // トークンは資格情報マネージャー (または gh) から、呼ぶ直前に読む
-        let result = match a.resolve_token() {
-            Ok(token) => fetch(&Account { token, ..a.clone() }, cfg.inbox.participating, etag.as_deref()).await,
-            Err(e) => Err(e),
+        let account = a.resolve_token().map(|token| Account { token, ..a.clone() });
+        let result = match &account {
+            Ok(account) => fetch(account, cfg.inbox.participating, etag.as_deref()).await,
+            Err(e) => Err(e.clone()),
         };
         acc.fetched_at = Some(now.to_rfc3339());
         match result {
@@ -115,13 +124,19 @@ pub async fn refresh(cfg: &Config, prev: Inbox, force: bool) -> Inbox {
                 acc.error = None;
             }
             Ok(Fetched::Items { items, etag, poll_interval }) => {
-                acc.items = items;
+                acc.items = carry_states(items, &acc.items);
                 acc.etag = etag;
                 acc.poll_interval = poll_interval;
                 acc.participating = cfg.inbox.participating;
                 acc.error = None;
             }
             Err(e) => acc.error = Some(e),
+        }
+        // 通知が取れたら、状態の古いもの・まだ無いものだけ読む (304 のときも、前回読めなかった分を読む)
+        if acc.error.is_none() {
+            if let Ok(account) = &account {
+                acc.state_error = fill_states(account, &mut acc.items).await.err();
+            }
         }
         out.accounts.push(acc);
     }
@@ -203,6 +218,116 @@ pub async fn fetch(account: &Account, participating: bool, if_none_match: Option
 fn dedup_by_id(items: Vec<Notification>) -> Vec<Notification> {
     let mut seen = std::collections::HashSet::new();
     items.into_iter().filter(|n| seen.insert(n.id.clone())).collect()
+}
+
+/// 1 回の GraphQL で問う Issue / PR の数
+const STATE_BATCH: usize = 50;
+
+/// 取り直した通知に、前回読んだ状態を移す。updated_at が変わっていないものだけ (変わったら閉じた・開き直したかもしれない)
+fn carry_states(mut items: Vec<Notification>, prev: &[Notification]) -> Vec<Notification> {
+    let old: std::collections::HashMap<&str, &Notification> = prev.iter().map(|n| (n.id.as_str(), n)).collect();
+    for n in &mut items {
+        if let Some(p) = old.get(n.id.as_str()) {
+            if p.state.is_some() && p.state_for.as_deref() == Some(n.updated_at.as_str()) {
+                n.state = p.state.clone();
+                n.state_reason = p.state_reason.clone();
+                n.state_for = p.state_for.clone();
+            }
+        }
+    }
+    items
+}
+
+/// Issue / PR の番号 (subject.url の末尾の `/issues/{n}` か `/pulls/{n}`)
+fn subject_number(n: &Notification) -> Option<u64> {
+    if n.subject_type != "Issue" && n.subject_type != "PullRequest" {
+        return None;
+    }
+    let url = n.api_url.as_deref()?;
+    let (head, num) = url.rsplit_once('/')?;
+    if !(head.ends_with("/issues") || head.ends_with("/pulls")) {
+        return None;
+    }
+    num.parse().ok()
+}
+
+/// 状態を読み直すべきか: Issue / PR で、まだ読んでいないか、読んだ後に更新があった
+fn needs_state(n: &Notification) -> bool {
+    subject_number(n).is_some() && (n.state.is_none() || n.state_for.as_deref() != Some(n.updated_at.as_str()))
+}
+
+/// q0: repository(owner:"o", name:"n") { issueOrPullRequest(number: 1) {...} } を並べた 1 つの問い
+fn states_query(targets: &[(String, String, u64)]) -> String {
+    let q = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
+    let mut out = String::from("query{");
+    for (j, (o, n, num)) in targets.iter().enumerate() {
+        out.push_str(&format!(
+            "q{j}:repository(owner:{},name:{}){{issueOrPullRequest(number:{num}){{__typename ...on Issue{{state stateReason}} ...on PullRequest{{state}}}}}} ",
+            q(o),
+            q(n)
+        ));
+    }
+    out.push('}');
+    out
+}
+
+/// 応答の data.q{j} から (状態, 閉じた理由)。どちらも小文字にする。見られないものは None
+fn parse_state(v: &Value, j: usize) -> Option<(String, Option<String>)> {
+    let x = v.get("data")?.get(format!("q{j}"))?.get("issueOrPullRequest")?;
+    let state = s(x, "state")?.to_lowercase();
+    let reason = if state == "closed" { s(x, "stateReason").map(|r| r.to_lowercase()) } else { None };
+    Some((state, reason))
+}
+
+/// 状態の古い Issue / PR の状態を、GraphQL でまとめて読む。見られないものは None のまま (画面は新着に出す)。
+/// 全体が失敗したときだけ Err (通知はそのまま使える)
+async fn fill_states(account: &Account, items: &mut [Notification]) -> Result<(), String> {
+    let idx: Vec<usize> = (0..items.len()).filter(|&i| needs_state(&items[i])).collect();
+    if idx.is_empty() {
+        return Ok(());
+    }
+    let client = reqwest::Client::builder()
+        .user_agent("RepoTether")
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let url = super::remote::graphql_url(&account.base_url);
+    for chunk in idx.chunks(STATE_BATCH) {
+        let targets: Vec<(String, String, u64)> = chunk
+            .iter()
+            .filter_map(|&i| {
+                let (o, n) = items[i].repo.split_once('/')?;
+                Some((o.to_string(), n.to_string(), subject_number(&items[i])?))
+            })
+            .collect();
+        // repo に / が無いものは無い (parse で full_name を入れている) が、数が合わなければ読まない
+        if targets.len() != chunk.len() {
+            continue;
+        }
+        let body = serde_json::json!({ "query": states_query(&targets) });
+        let resp = client
+            .post(&url)
+            .bearer_auth(account.token.trim())
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("Issue / PR の状態を読めません: {e}"))?;
+        let status = resp.status();
+        let v: Value = resp.json().await.map_err(|e| format!("Issue / PR の状態の応答を読めません: {e}"))?;
+        if !status.is_success() || v.get("data").is_none_or(|d| d.is_null()) {
+            let msg = v.pointer("/errors/0/message").or_else(|| v.get("message")).and_then(|m| m.as_str()).unwrap_or("");
+            return Err(format!("Issue / PR の状態を読めません: {status} {}", util::truncate_chars(msg, 200)));
+        }
+        for (j, &i) in chunk.iter().enumerate() {
+            if let Some((state, reason)) = parse_state(&v, j) {
+                let n = &mut items[i];
+                n.state = Some(state);
+                n.state_reason = reason;
+                n.state_for = Some(n.updated_at.clone());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// GitHub に書く操作。本人が「済」「黙」を押し、設定で GitHub への書き込みを入れているときだけ呼ぶ
@@ -327,6 +452,7 @@ pub fn parse(account_id: &str, v: &Value) -> Option<Notification> {
         updated_at: s(v, "updated_at").unwrap_or_default(),
         unread: v.get("unread").and_then(|x| x.as_bool()).unwrap_or(false),
         last_read_at: s(v, "last_read_at"),
+        ..Default::default()
     })
 }
 
@@ -416,6 +542,61 @@ mod tests {
         let items = vec![one("1", "new"), one("2", "b"), one("1", "old"), one("3", "c")];
         let got: Vec<(String, String)> = dedup_by_id(items).into_iter().map(|n| (n.id, n.title)).collect();
         assert_eq!(got, vec![("1".into(), "new".into()), ("2".into(), "b".into()), ("3".into(), "c".into())]);
+    }
+
+    #[test]
+    fn carries_state_only_while_updated_at_is_the_same() {
+        let mut a = parse("a", &sample()).unwrap();
+        a.updated_at = "t1".into();
+        let mut prev = a.clone();
+        prev.state = Some("closed".into());
+        prev.state_reason = Some("completed".into());
+        prev.state_for = Some("t1".into());
+        let got = carry_states(vec![a.clone()], &[prev.clone()]);
+        assert_eq!(got[0].state.as_deref(), Some("closed"));
+        assert_eq!(got[0].state_reason.as_deref(), Some("completed"));
+        assert!(!needs_state(&got[0]));
+        // 更新があったら読み直す (開き直したかもしれない)
+        a.updated_at = "t2".into();
+        let got = carry_states(vec![a], &[prev]);
+        assert_eq!(got[0].state, None);
+        assert!(needs_state(&got[0]));
+    }
+
+    #[test]
+    fn subject_numbers_only_for_issues_and_prs() {
+        let mut n = parse("a", &sample()).unwrap();
+        assert_eq!(subject_number(&n), Some(412));
+        n.subject_type = "PullRequest".into();
+        n.api_url = Some("https://api.github.com/repos/o/r/pulls/7".into());
+        assert_eq!(subject_number(&n), Some(7));
+        n.subject_type = "CheckSuite".into();
+        assert_eq!(subject_number(&n), None);
+        n.subject_type = "Issue".into();
+        n.api_url = None;
+        assert_eq!(subject_number(&n), None);
+        n.api_url = Some("https://api.github.com/repos/o/r/releases/9".into());
+        assert_eq!(subject_number(&n), None);
+    }
+
+    #[test]
+    fn states_query_and_parse() {
+        let q = states_query(&[("o".into(), "a\"b".into(), 12)]);
+        assert!(q.starts_with("query{q0:repository(owner:\"o\",name:\"a\\\"b\"){issueOrPullRequest(number:12)"));
+        assert!(q.contains("...on PullRequest{state}"));
+        let v = json!({
+            "data": {
+                "q0": { "issueOrPullRequest": { "__typename": "Issue", "state": "CLOSED", "stateReason": "NOT_PLANNED" } },
+                "q1": { "issueOrPullRequest": { "__typename": "PullRequest", "state": "MERGED" } },
+                "q2": { "issueOrPullRequest": { "__typename": "Issue", "state": "OPEN", "stateReason": "REOPENED" } },
+                "q3": null
+            },
+            "errors": [{ "message": "Could not resolve to a Repository" }]
+        });
+        assert_eq!(parse_state(&v, 0), Some(("closed".into(), Some("not_planned".into()))));
+        assert_eq!(parse_state(&v, 1), Some(("merged".into(), None)));
+        assert_eq!(parse_state(&v, 2), Some(("open".into(), None)));
+        assert_eq!(parse_state(&v, 3), None);
     }
 
     #[test]

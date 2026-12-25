@@ -230,6 +230,12 @@ export interface InboxItem {
   updatedAt: string;
   unread: boolean;
   lastReadAt: string | null;
+  /** Issue / PR の状態 (open / closed / merged)。取れなかったもの・前の版で取ったものは無い */
+  state?: string | null;
+  /** Issue を閉じた理由 (completed / not_planned / duplicate) */
+  stateReason?: string | null;
+  /** state を読んだときの updatedAt */
+  stateFor?: string | null;
 }
 
 export interface AccountInbox {
@@ -242,6 +248,8 @@ export interface AccountInbox {
   items: InboxItem[];
   /** 最後の取得の失敗。失敗しても items は前回のまま */
   error: string | null;
+  /** Issue / PR の状態を読めなかった理由 (状態の分からないものは新着に出す) */
+  stateError?: string | null;
 }
 
 export interface Inbox {

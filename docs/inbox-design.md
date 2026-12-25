@@ -24,7 +24,12 @@ GitHub の Notifications API (`GET /notifications`)。アカウントごとに�
 - 取る時: 起動時、「更新」ボタン、一定の間隔 (既定 5 分。応答の `X-Poll-Interval` より短くしない)
 - 定期の取得は 1 ページ目に前回の ETag (`If-None-Match`) を付ける。304 は rate limit を減らさない。`If-Modified-Since` は効かない (実測)。本人の「更新」は ETag を付けずに全部取る
 - 取る範囲: 既定は `all=false` (GitHub で未読のもの)。手元で「済」にしたものは手元の状態で隠す (§4.3)
-- Issue / PR の状態 (open・closed・merged) は、行を開いたときだけ `subject.url` を取る (一覧では取らない)
+- Issue / PR の状態 (open・closed・merged) は、通知を取るたびに GraphQL の `issueOrPullRequest` で 50 件ずつまとめて読む
+  (2026-12-25 に変更。当初は「行を開いたときだけ」としていたが作っていなかった)。
+  - 読んだときの `updated_at` を `stateFor` に持ち、変わっていない通知は読み直さない
+  - 閉じた・マージ済みは「閉じた」へ外す (順番は 黙 > 済 > 閉じた > 後で > 規則)。閉じた後の返信や言及も「閉じた」に入る
+  - 読めないもの (見られないリポジトリなど) は状態が分からないまま新着に出す。全体が失敗したら `stateError` に理由を残す
+  - 実測 (2026-12-25): 未読 198 件のうち 166 件 (84%) が閉じた・マージ済みだった。「⟳ 更新」は状態の読み込みを含めて約 7 秒
 - 認証は既存の `Account::resolve_token` をそのまま使う
   - `gh` を借りる方式: 既定のスコープ `repo` で通知が読める
   - **fine-grained token は Notifications API に使えない** (GitHub の制限)。classic token (`notifications` か `repo`) が要る。

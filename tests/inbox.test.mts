@@ -145,7 +145,7 @@ test("規則: 上から順に最初に合ったもの。どれにも合わなけ
       ["3", "show", null],
     ],
   );
-  assert.deepEqual(ib.bucketCounts(cl), { show: 1, dim: 1, hide: 1, snoozed: 0, done: 0, muted: 0 });
+  assert.deepEqual(ib.bucketCounts(cl), { show: 1, dim: 1, hide: 1, snoozed: 0, done: 0, muted: 0, closed: 0 });
 });
 
 test("規則: glob は大文字小文字を区別せず、* 以外の記号はそのまま", () => {
@@ -178,6 +178,41 @@ test("1 件ずつ: 黙 > 済 > 後で > 規則。済は新しい動きがあれ�
     cl.map((x) => x.bucket),
     ["muted", "done", "dim", "snoozed", "dim"],
   );
+});
+
+test("閉じた: GitHub で閉じた・マージ済みは、後でや規則より先に「閉じた」へ。黙・済は先。状態の分からないものは出す", () => {
+  const st = ib.emptyState();
+  st.muted["1"] = { at: "", seen: "", title: "", repo: "" };
+  st.done["2"] = { updatedAt: "2026-12-18T10:00:00Z", at: "" };
+  st.snoozed["4"] = { until: "2026-12-21T04:00:00Z", at: "" };
+  const items = [
+    item("1", { state: "closed" }),
+    item("2", { state: "merged" }),
+    item("3", { state: "merged", subjectType: "PullRequest" }),
+    item("4", { state: "closed" }),
+    item("5", { state: "open" }),
+    item("6"),
+    item("7", { state: "closed", reason: "author" }),
+  ];
+  const cl = ib.classify(items, [rule({ reason: ["author"], action: "hide" })], st, NOW);
+  assert.deepEqual(
+    cl.map((x) => x.bucket),
+    ["muted", "done", "closed", "closed", "show", "show", "closed"],
+  );
+  // タブの数・状態タブの札には数えない
+  assert.equal(ib.tabCount(items, [], ib.emptyState(), NOW), 2);
+});
+
+test("状態の札: マージ済・取り下げ・見送り・重複・閉じた。開いているもの・分からないものは無し", () => {
+  const tag = (o: Record<string, unknown>) => ib.stateTag(item("1", o))?.label ?? null;
+  assert.equal(tag({ state: "merged", subjectType: "PullRequest" }), "⇄ マージ済");
+  assert.equal(tag({ state: "closed", subjectType: "PullRequest" }), "⊘ 取り下げ");
+  assert.equal(tag({ state: "closed", stateReason: "not_planned" }), "⊘ 見送り");
+  assert.equal(tag({ state: "closed", stateReason: "duplicate" }), "⊘ 重複");
+  assert.equal(tag({ state: "closed", stateReason: "completed" }), "✓ 閉じた");
+  assert.equal(tag({ state: "closed" }), "✓ 閉じた");
+  assert.equal(tag({ state: "open" }), null);
+  assert.equal(tag({}), null);
 });
 
 test("タブの数は、出すになった未読だけ", () => {

@@ -142,8 +142,8 @@ export function hasInboxAccounts(cfg: { accounts: { id: string; kind: string; en
 
 // ---- 取捨選択 (設計 §4) ----
 
-/** 一覧での行き先。show / dim / hide は規則で、snoozed / done / muted は 1 件ずつの操作で決まる */
-export type Bucket = "show" | "dim" | "hide" | "snoozed" | "done" | "muted";
+/** 一覧での行き先。show / dim / hide は規則で、snoozed / done / muted は 1 件ずつの操作で、closed は GitHub の状態で決まる */
+export type Bucket = "show" | "dim" | "hide" | "snoozed" | "done" | "muted" | "closed";
 
 export const BUCKET_LABEL: Record<Bucket, string> = {
   show: "新着",
@@ -152,7 +152,23 @@ export const BUCKET_LABEL: Record<Bucket, string> = {
   snoozed: "後で",
   done: "済",
   muted: "黙",
+  closed: "閉じた",
 };
+
+/** Issue / PR がもう終わっているか (閉じた・マージ済み)。状態が分からないものは終わっていない扱い (新着に出す) */
+export function isClosed(it: Pick<InboxItem, "state">): boolean {
+  return it.state === "closed" || it.state === "merged";
+}
+
+/** 行に出す状態の札。開いているもの・分からないものは null (札を付けない) */
+export function stateTag(it: Pick<InboxItem, "state" | "stateReason" | "subjectType">): { label: string; tip: string } | null {
+  if (it.state === "merged") return { label: "⇄ マージ済", tip: "この PR はマージされています" };
+  if (it.state !== "closed") return null;
+  if (it.subjectType === "PullRequest") return { label: "⊘ 取り下げ", tip: "この PR はマージされずに閉じられています" };
+  if (it.stateReason === "not_planned") return { label: "⊘ 見送り", tip: "この Issue は「対応しない」で閉じられています" };
+  if (it.stateReason === "duplicate") return { label: "⊘ 重複", tip: "この Issue は重複として閉じられています" };
+  return { label: "✓ 閉じた", tip: "この Issue は閉じられています" };
+}
 
 /** 手元の状態 (キャッシュのフォルダの inbox-state.json)。GitHub には書かない */
 export interface InboxState {
@@ -255,7 +271,8 @@ export interface Classified {
 }
 
 /**
- * 1 件ずつの行き先を決める。順番: 黙 > 済 (その後に動きが無いもの) > 後で (期限の前) > 規則 (最初に合ったもの) > 出す
+ * 1 件ずつの行き先を決める。
+ * 順番: 黙 > 済 (その後に動きが無いもの) > 閉じた (GitHub で閉じた・マージ済み) > 後で (期限の前) > 規則 (最初に合ったもの) > 出す
  */
 export function classify(items: InboxItem[], rules: InboxRule[], state: InboxState, now: number): Classified[] {
   const compiled = rules.map(compileRule);
@@ -263,6 +280,7 @@ export function classify(items: InboxItem[], rules: InboxRule[], state: InboxSta
     if (state.muted[item.id]) return { item, bucket: "muted", rule: null };
     const d = state.done[item.id];
     if (d && Date.parse(item.updatedAt) <= Date.parse(d.updatedAt)) return { item, bucket: "done", rule: null };
+    if (isClosed(item)) return { item, bucket: "closed", rule: null };
     const s = state.snoozed[item.id];
     if (s && Date.parse(s.until) > now) return { item, bucket: "snoozed", rule: null };
     const i = compiled.findIndex((c) => c.test(item));
@@ -272,7 +290,7 @@ export function classify(items: InboxItem[], rules: InboxRule[], state: InboxSta
 }
 
 export function bucketCounts(cl: Classified[]): Record<Bucket, number> {
-  const c: Record<Bucket, number> = { show: 0, dim: 0, hide: 0, snoozed: 0, done: 0, muted: 0 };
+  const c: Record<Bucket, number> = { show: 0, dim: 0, hide: 0, snoozed: 0, done: 0, muted: 0, closed: 0 };
   for (const x of cl) c[x.bucket]++;
   return c;
 }
